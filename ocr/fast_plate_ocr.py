@@ -138,63 +138,89 @@ class FastPlateReader:
             strips = self._split_lines(gray)
 
             # One batched recognizer forward for all line strips.
+            # Results stay ALIGNED with strips (None = line unread), so
+            # a missed line is identifiable and retryable.
             line_results = self._recognize_batched(strips)
 
-            texts = [t for t, _ in line_results if t]
-            confs = [c for t, c in line_results if t]
+            if len(strips) == 2:
+                # Per-line salvage: the batched pass can whiff one line
+                # while the other reads fine. Retry each missing line
+                # individually — the bottom (registration) line with a
+                # digits-only decoder, the top unconstrained. Without
+                # the top retry, crisp two-line plates were logged as
+                # digits-only whenever the batched pass lost line 1.
+                if self._line_empty(line_results[0]):
+                    line_results[0] = self._recognize_strip(strips[0])
+                if self._line_empty(line_results[1]) or not any(
+                    ch.isdigit() for ch in line_results[1][0]
+                ):
+                    res = self._recognize_strip(strips[1], digits_only=True)
+                    if res is not None:
+                        line_results[1] = res
 
-            # Salvage pass: if the bottom (digits) line came back empty
-            # or garbled, retry just that strip with a digits-only
-            # decoder — the registration number alone is still useful.
-            if len(strips) == 2 and (len(texts) < 2 or not any(
-                ch.isdigit() for t in texts for ch in t
-            )):
-                res = self._recognize_strip(strips[-1], digits_only=True)
-                if res is not None:
-                    texts.append(res[0])
-                    confs.append(res[1])
+            if len(strips) > 1 and all(
+                self._line_empty(r) or r[1] < self._MIN_LINE_CONF
+                for r in line_results
+            ):
+                # Every line strip read as noise — the line split was
+                # probably wrong (a single-line plate cut mid-characters
+                # by a false projection valley). Re-read the plate as
+                # one strip before giving up: a real single-line plate
+                # recognizes far better whole than halved.
+                whole = self._recognize_strip(self._tighten(gray))
+                if not self._line_empty(whole):
+                    logger.debug(
+                        f"line split yielded only noise — whole-plate "
+                        f"reread: '{whole[0]}' ({whole[1]:.2f})"
+                    )
+                    line_results = [whole]
 
-            if not texts:
+            pairs = [r for r in line_results if not self._line_empty(r)]
+            if not pairs:
                 logger.debug(
                     f"reject: recognizer returned no text "
                     f"({len(strips)} line strip(s))"
                 )
                 return None
 
-            # Guard against reading the same text twice via a bad line
-            # split: if one line's text contains the other's, keep only
-            # the longer one.
-            if len(texts) == 2:
-                a, b = texts
-                if a in b:
-                    texts = [b]
-                elif b in a:
-                    texts = [a]
+            scored = self._score_lines(pairs)
+            if scored is not None and scored[2]:
+                # Format-valid even with every line included — a
+                # grammar match is stronger evidence than per-line
+                # decoder confidence, keep the full read.
+                return scored[0], scored[1]
 
-            raw = "".join(texts)
-            cleaned = clean_raw_reading(raw, self.min_length, self.max_length)
-            if not cleaned:
+            # A line read at garbage confidence is recognizer noise —
+            # an unreadable top line comes back as e.g. '@नम' at 0.01,
+            # and concatenating it corrupts the other line's honest
+            # text ('4099' -> 'NAMA4099'). Since the full assembly
+            # didn't snap to a valid plate above, drop noise lines and
+            # score what remains.
+            strong = [r for r in pairs if r[1] >= self._MIN_LINE_CONF]
+            if strong and len(strong) < len(pairs):
                 logger.debug(
-                    f"reject: raw read '{raw}' emptied by normalization "
+                    f"dropped {len(pairs) - len(strong)} noise line(s) "
+                    f"(conf < {self._MIN_LINE_CONF}): "
+                    f"{[(t, round(c, 3)) for t, c in pairs if c < self._MIN_LINE_CONF]}"
+                )
+                rescored = self._score_lines(strong)
+                if rescored is not None:
+                    scored = rescored
+
+            if scored is None:
+                logger.debug(
+                    "reject: read emptied by normalization "
                     f"(length bounds {self.min_length}-{self.max_length})"
                 )
                 return None
 
-            confidence = float(np.mean(confs))
-
-            snapped, format_valid = snap_to_plate_grammar(cleaned)
+            text, confidence, format_valid = scored
             if format_valid:
-                # A format-valid plate is stronger evidence than raw
-                # decoder confidence (which runs low on small crops
-                # without CRAFT's tight boxes) — accept it outright and
-                # let it win consensus votes accordingly.
-                confidence = min(1.0, max(confidence + 0.15, 0.40))
-                return (snapped, confidence)
-
-            if len(cleaned) >= self.min_length and confidence >= self.conf_threshold:
-                return (cleaned, min(1.0, confidence))
+                return text, confidence
+            if len(text) >= self.min_length and confidence >= self.conf_threshold:
+                return text, min(1.0, confidence)
             logger.debug(
-                f"reject: '{cleaned}' conf={confidence:.2f} below "
+                f"reject: '{text}' conf={confidence:.2f} below "
                 f"threshold {self.conf_threshold} (not format-valid)"
             )
             return None
@@ -206,6 +232,50 @@ class FastPlateReader:
     # ── Internals ───────────────────────────────────────────────────
 
     _SHARPEN = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]])
+
+    # Per-line noise floor: measured garbage on unreadable line strips
+    # scores 0.007-0.12, honest line reads 0.25+. Applied only when the
+    # full multi-line assembly is not already format-valid.
+    _MIN_LINE_CONF = 0.15
+
+    def _score_lines(
+        self, pairs: List[Tuple[str, float]]
+    ) -> Optional[Tuple[str, float, bool]]:
+        """
+        Assemble line reads into one plate candidate.
+
+        Returns (text, confidence, format_valid), with the format-valid
+        confidence boost applied, or None when normalization empties
+        the assembled text.
+        """
+        texts = [t for t, _ in pairs]
+        confs = [c for _, c in pairs]
+
+        # Guard against reading the same text twice via a bad line
+        # split: if one line's text contains the other's, keep only
+        # the longer one.
+        if len(texts) == 2:
+            a, b = texts
+            if a in b:
+                texts = [b]
+            elif b in a:
+                texts = [a]
+
+        raw = "".join(texts)
+        cleaned = clean_raw_reading(raw, self.min_length, self.max_length)
+        if not cleaned:
+            return None
+
+        confidence = float(np.mean(confs))
+        snapped, format_valid = snap_to_plate_grammar(cleaned)
+        if format_valid:
+            # A format-valid plate is stronger evidence than raw
+            # decoder confidence (which runs low on small crops
+            # without CRAFT's tight boxes) — boost it so it wins
+            # consensus votes accordingly.
+            confidence = min(1.0, max(confidence + 0.15, 0.40))
+            return snapped, confidence, True
+        return cleaned, confidence, False
 
     def _preprocess(self, crop: np.ndarray) -> np.ndarray:
         """
@@ -270,6 +340,13 @@ class FastPlateReader:
         Split a (possibly) two-line plate into line strips using the
         horizontal ink-projection profile — the row band with the least
         ink near the vertical middle is the line gap.
+
+        Tilted plates fill the straight projection valley (the tail of
+        line 1 overlaps the head of line 2 in row space — measured 0.43
+        valley ratio on a plate needing ~8° of leveling, vs the 0.15
+        guard), which used to silently degrade them to single-strip
+        reads that latch onto the digits line. When the straight valley
+        fails, shear angles are searched for one that opens a clean gap.
         """
         h, w = gray.shape[:2]
         if h < 40:  # too short to hold two readable lines
@@ -278,27 +355,16 @@ class FastPlateReader:
         _, binary = cv2.threshold(
             gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
         )
-        profile = binary.sum(axis=1).astype(np.float64)
-        # Smooth to ignore single-row noise
-        kernel = np.ones(5) / 5.0
-        profile = np.convolve(profile, kernel, mode="same")
+        binary = self._strip_frame_ink(binary)
 
-        lo, hi = int(h * 0.30), int(h * 0.70)
-        band = profile[lo:hi]
-        if band.size == 0:
-            return [self._tighten(gray)]
-        split = lo + int(np.argmin(band))
-
-        # A real line gap is nearly ink-free relative to text rows, and
-        # both halves must contain substantial text of their own —
-        # otherwise this is a single-line plate whose characters merely
-        # thin out mid-height (e.g. 0/8 digit strokes), and splitting it
-        # reads the same text twice.
-        if profile[split] > 0.15 * profile.max():
-            return [self._tighten(gray)]
-        top_peak = profile[:split].max() if split > 0 else 0
-        bot_peak = profile[split:].max() if split < h else 0
-        if min(top_peak, bot_peak) < 0.40 * profile.max():
+        split = self._valley_split(binary)
+        if split is None:
+            gray_lvl, binary_lvl = self._shear_level(gray, binary)
+            if gray_lvl is not None:
+                split = self._valley_split(binary_lvl)
+                if split is not None:
+                    gray = gray_lvl
+        if split is None:
             return [self._tighten(gray)]
 
         top, bottom = gray[:split], gray[split:]
@@ -306,16 +372,127 @@ class FastPlateReader:
             return [self._tighten(gray)]
         return [self._tighten(top), self._tighten(bottom)]
 
-    def _recognize_batched(self, strips: List[np.ndarray]) -> List[Tuple[str, float]]:
+    @staticmethod
+    def _strip_frame_ink(binary: np.ndarray) -> np.ndarray:
+        """
+        Remove the plate's frame/rim from an ink mask: connected
+        components that touch the crop edge AND span most of a
+        dimension are border artifacts, not characters. Left in, the
+        frame's side rails add ink to every profile row and no line
+        gap can ever show (measured: a clean two-line plate's valley
+        read 0.43 with its frame, 0.02 without).
+        """
+        h, w = binary.shape[:2]
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(binary, 8)
+        if n <= 1:
+            return binary
+        edge = np.unique(np.concatenate([
+            labels[0], labels[-1], labels[:, 0], labels[:, -1]
+        ]))
+        out = binary.copy()
+        for lbl in edge:
+            if lbl == 0:
+                continue
+            _, _, bw, bh, _ = stats[lbl]
+            if bw > 0.85 * w or bh > 0.85 * h:
+                out[labels == lbl] = 0
+        return out
+
+    @staticmethod
+    def _valley_split(binary: np.ndarray) -> Optional[int]:
+        """
+        Find the row separating two text lines in an ink mask, or None.
+
+        A real line gap is nearly ink-free relative to text rows, and
+        both halves must contain substantial text of their own —
+        otherwise this is a single-line plate whose characters merely
+        thin out mid-height (e.g. 0/8 digit strokes), and splitting it
+        reads the same text twice.
+        """
+        h = binary.shape[0]
+        profile = binary.sum(axis=1).astype(np.float64)
+        # Smooth to ignore single-row noise
+        kernel = np.ones(5) / 5.0
+        profile = np.convolve(profile, kernel, mode="same")
+
+        lo, hi = int(h * 0.30), int(h * 0.70)
+        band = profile[lo:hi]
+        if band.size == 0 or profile.max() <= 0:
+            return None
+        split = lo + int(np.argmin(band))
+
+        if profile[split] > 0.15 * profile.max():
+            return None
+        top_peak = profile[:split].max() if split > 0 else 0
+        bot_peak = profile[split:].max() if split < h else 0
+        if min(top_peak, bot_peak) < 0.40 * profile.max():
+            return None
+        return split
+
+    def _shear_level(self, gray: np.ndarray, binary: np.ndarray):
+        """
+        Search vertical shear angles (±~17°) for the one that opens the
+        deepest ink-free valley between two text lines, and return the
+        (sheared gray, sheared binary) pair — or (None, None) when no
+        shear produces a usable valley.
+        """
+        h, w = gray.shape[:2]
+
+        best = (None, None, 1.0)  # (gray, binary, valley_ratio)
+        for t in (-0.30, -0.25, -0.20, -0.15, -0.10, -0.05,
+                  0.05, 0.10, 0.15, 0.20, 0.25, 0.30):
+            pad = int(abs(t) * w) + 1
+            ty = pad if t < 0 else 0
+            m = np.float32([[1, 0, 0], [t, 1, ty]])
+            size = (w, h + pad)
+            b = cv2.warpAffine(
+                binary, m, size,
+                flags=cv2.INTER_NEAREST,
+                borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+            )
+            profile = b.sum(axis=1).astype(np.float64)
+            profile = np.convolve(profile, np.ones(5) / 5.0, mode="same")
+            if profile.max() <= 0:
+                continue
+            bh = b.shape[0]
+            band = profile[int(bh * 0.30):int(bh * 0.70)]
+            if band.size == 0:
+                continue
+            ratio = band.min() / profile.max()
+            if ratio < best[2]:
+                g = cv2.warpAffine(
+                    gray, m, size,
+                    flags=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_REPLICATE,
+                )
+                best = (g, b, ratio)
+
+        if best[2] <= 0.15:  # same gate _valley_split applies
+            logger.debug(f"shear-leveled two-line split (valley {best[2]:.2f})")
+            return best[0], best[1]
+        return None, None
+
+    @staticmethod
+    def _line_empty(result: Optional[Tuple[str, float]]) -> bool:
+        """True when a per-strip recognition slot holds no usable text."""
+        return result is None or not result[0].strip()
+
+    def _recognize_batched(
+        self, strips: List[np.ndarray]
+    ) -> List[Optional[Tuple[str, float]]]:
         """
         Recognize all line strips in ONE recognizer call: strips are
         stacked into a single canvas (padded to common width, separated
         by blank gaps) and passed as a horizontal_list, so the model
         runs one batched forward instead of one call per line.
+
+        Returns a list ALIGNED with `strips` — entry i is (text, conf)
+        for strip i, or None when the recognizer produced nothing for
+        that strip. Alignment is what lets the caller retry exactly the
+        line that failed.
         """
         if len(strips) == 1:
-            res = self._recognize_strip(strips[0])
-            return [res] if res else []
+            return [self._recognize_strip(strips[0])]
 
         gap = 16
         w = max(s.shape[1] for s in strips)
@@ -323,11 +500,16 @@ class FastPlateReader:
         canvas = np.full((total_h, w), 255, dtype=np.uint8)
 
         boxes = []
+        centers = []  # vertical center of each strip on the canvas
         y = 0
         for s in strips:
             sh, sw = s.shape[:2]
             canvas[y:y + sh, :sw] = s
-            boxes.append([0, w, y, y + sh])  # [x_min, x_max, y_min, y_max]
+            # Box tight to the strip's OWN width — spanning the full
+            # padded canvas width put a slab of blank padding inside
+            # narrower strips' boxes and degraded their recognition.
+            boxes.append([0, sw, y, y + sh])  # [x_min, x_max, y_min, y_max]
+            centers.append(y + sh / 2)
             y += sh + gap
 
         results = self.reader.recognize(
@@ -340,13 +522,19 @@ class FastPlateReader:
             contrast_ths=0.0,
         )
 
-        # Map results back to strips by vertical position, top-to-bottom.
-        out: List[Tuple[str, float]] = []
-        ordered = sorted(results or [], key=lambda r: min(p[1] for p in r[0]))
-        for r in ordered:
+        # Map each result back to its strip by vertical center; keep
+        # slots with no text as None so the caller sees which line failed.
+        out: List[Optional[Tuple[str, float]]] = [None] * len(strips)
+        for r in results or []:
             text, conf = r[1], float(r[2])
-            if text.strip():
-                out.append((text, conf))
+            if not text.strip():
+                continue
+            yc = (min(p[1] for p in r[0]) + max(p[1] for p in r[0])) / 2
+            idx = min(range(len(strips)), key=lambda i: abs(centers[i] - yc))
+            if out[idx] is None:
+                out[idx] = (text, conf)
+            else:  # recognizer split one strip into fragments — merge
+                out[idx] = (out[idx][0] + text, (out[idx][1] + conf) / 2)
         return out
 
     def _recognize_strip(
