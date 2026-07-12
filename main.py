@@ -291,6 +291,12 @@ def main():
         logger.info(f"  Average FPS      : {avg_fps:.1f}")
         logger.info(f"  Vehicles tracked : {stats['total_vehicles_tracked']}")
         logger.info(f"  Plates detected  : {stats['plates_detected']}")
+        logger.info(
+            f"  Confirmed reads  : "
+            f"{stats['plates_full']} full plate, "
+            f"{stats['plates_digits']} digits-only, "
+            f"{stats['plates_partial']} partial"
+        )
         if video_writer is not None:
             logger.info(f"  Output saved to  : {args.output}")
         logger.info("=" * 60)

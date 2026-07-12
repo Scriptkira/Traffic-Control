@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 import config
+from ocr.fast_plate_ocr import classify_plate_read
 from ocr.text_normalize import clean_consensus_reading
 
 
@@ -51,7 +52,17 @@ class VehicleRecord:
         if not plate_text:
             return False
 
-        # Compute crop area as spatial confidence weight
+        # Crop area is recorded for diagnostics but deliberately NOT
+        # used as a vote weight: read quality is non-monotonic in crop
+        # size. The largest crops come from the tripwire-crossing
+        # frames where the plate is tilted/flattened, and area
+        # weighting let those garbage reads outvote correct mid-range
+        # reads (measured: '8050' from a 202x122 crossing crop outvoted
+        # '4050' from a 92x63 mid-approach crop, logging 808050 for
+        # plate BA1HA4050). The size floor is already enforced at read
+        # time (OCR_MIN_CROP_HEIGHT); an upper size/aspect bound can't
+        # be used instead because flattened two-line plates overlap
+        # legitimate single-line plates in shape (aspect ~4.4 vs ~4.5).
         if plate_bbox:
             x1, y1, x2, y2 = plate_bbox
             area = max(1.0, (x2 - x1) * (y2 - y1))
@@ -64,17 +75,34 @@ class VehicleRecord:
         # Find max length of cleaned readings in history
         max_len = max(len(r) for r, _, _ in self.plate_history)
 
-        consensus_chars = []
+        # Votes are aligned from the RIGHT (registration digits are the
+        # most stable zone), weighted by confidence only.
+        position_best = []    # best char per position, right to left
+        position_total = []   # total vote weight per position
         for i in range(1, max_len + 1):
             char_weights = defaultdict(float)
-            for r, conf, a in self.plate_history:
+            for r, conf, _ in self.plate_history:
                 if len(r) >= i:
-                    char = r[-i]
-                    # Weight vote by confidence * area
-                    char_weights[char] += conf * a
-            if char_weights:
-                best_char = max(char_weights.items(), key=lambda x: x[1])[0]
-                consensus_chars.append(best_char)
+                    char_weights[r[-i]] += conf
+            if not char_weights:
+                break
+            position_best.append(
+                max(char_weights.items(), key=lambda x: x[1])[0]
+            )
+            position_total.append(sum(char_weights.values()))
+
+        # Trim weakly-supported leading positions: totals are
+        # non-increasing right-to-left (every read votes its own length
+        # of trailing positions), so a lone long garbage read otherwise
+        # extends the consensus with its prefix ('80DHA0' turning
+        # '4050' into '804050'). Keep positions carrying at least 25%
+        # of the strongest position's weight.
+        strongest = position_total[0] if position_total else 0.0
+        consensus_chars = []
+        for ch, total in zip(position_best, position_total):
+            if total < 0.25 * strongest:
+                break
+            consensus_chars.append(ch)
 
         consensus = "".join(reversed(consensus_chars))
 
@@ -126,6 +154,16 @@ class VehicleRecord:
     def has_plate(self) -> bool:
         """Whether a plate has been successfully read."""
         return self.best_plate_text is not None
+
+    @property
+    def plate_quality(self) -> str:
+        """
+        Read-completeness label for the current consensus text:
+        "full" (grammar-valid zonal plate), "digits" (registration
+        digits solid, letters uncertain), or "partial". A label, not a
+        gate — the vehicle is counted either way.
+        """
+        return classify_plate_read(self.best_plate_text or "")
 
     # ── Relative plate position caching ──────────────────────────
     # Once a vehicle's plate has been successfully read at high confidence,

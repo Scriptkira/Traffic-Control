@@ -401,9 +401,15 @@ class ANPRPipeline:
                     plate_text=record.best_plate_text,
                     confidence=record.best_confidence,
                 )
+                quality = {
+                    "full": "full plate confirmed",
+                    "digits": "digits confirmed, letters uncertain",
+                    "partial": "partial read",
+                }[record.plate_quality]
                 logger.info(
                     f"Plate detected — ID:{track_id} "
                     f"Plate:{record.best_plate_text} "
+                    f"[{quality}] "
                     f"Conf:{confidence:.2f}"
                 )
             else:
@@ -460,10 +466,20 @@ class ANPRPipeline:
         total_plates = sum(
             1 for r in self.vehicle_records.values() if r.has_plate
         )
+        # Read-completeness breakdown over CONFIRMED (>= min votes)
+        # consensus reads. Labels never gate counting: every tracked
+        # vehicle is in total_vehicles_tracked regardless of OCR.
+        quality = {"full": 0, "digits": 0, "partial": 0}
+        for r in self.vehicle_records.values():
+            if r.logged:
+                quality[r.plate_quality] += 1
         return {
             "frames_processed": self.frame_count,
             "total_vehicles_tracked": len(self.vehicle_records),
             "plates_detected": total_plates,
+            "plates_full": quality["full"],
+            "plates_digits": quality["digits"],
+            "plates_partial": quality["partial"],
             "active_tracks": len(self.tracker.tracks),
             "log_entries": len(self.log_panel.entries),
         }

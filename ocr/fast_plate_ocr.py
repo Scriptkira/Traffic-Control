@@ -37,6 +37,34 @@ logger = logging.getLogger(__name__)
 # category letters, 4-digit registration number.
 PLATE_RE = re.compile(r'^([A-Z]{1,4})(\d{1,2})([A-Z]{1,4})(\d{4})$')
 
+# The zone codes that can legitimately open a Nepali plate, romanized
+# the same way ocr/text_normalize.py transliterates them. These are the
+# 14 pre-federal administrative zones (Mechi, Kosi, Sagarmatha,
+# Janakpur, Bagmati, Narayani, Gandaki, Lumbini, Dhawalagiri, Rapti,
+# Bheri, Karnali, Seti, Mahakali) — zonal-era plates, which is what
+# this footage carries, all start with one of them. Both the 2-letter
+# plate romanization and the transliterator's 3-letter form (trailing
+# 'A' kept, e.g. ध -> DHA) are included; गं (Gandaki) comes out GAN.
+VALID_PROVINCE_CODES = frozenset({
+    "ME", "KO", "SA", "JA", "BA", "NA", "GA", "GAN", "LU",
+    "DH", "DHA", "RA", "BHE", "KA", "SE", "MA",
+})
+
+# The vehicle-category letters that can follow the lot number, again in
+# this project's transliteration. Zonal-system classes by ownership:
+# private क KA / च CHA / प PA, three-wheeler ह HA, tractor त TA,
+# public ख KHA / ज JA / फ PHA, government ग GA / झ JHA / ब BA,
+# corporation घ GHA / ञ NYA, tourist य YA. (Diplomatic सी.डी. plates
+# use a different structure PLATE_RE never matches, so CD is omitted.)
+VALID_CATEGORY_CODES = frozenset({
+    "KA", "KHA", "GA", "GHA", "CHA", "JA", "JHA", "NYA",
+    "TA", "PA", "PHA", "BA", "HA", "YA",
+})
+
+# Devanagari codepoint block — used to detect a plate's script so the
+# digit-line retry can be constrained to the matching digit set.
+_DEVANAGARI_RE = re.compile(r'[ऀ-ॿ]')
+
 # Zone-aware confusion pairs (aggressive but one-directional per zone).
 _TO_DIGIT = str.maketrans({
     'O': '0', 'Q': '0', 'D': '0', 'I': '1', 'L': '1',
@@ -58,8 +86,16 @@ def snap_to_plate_grammar(text: str) -> Tuple[str, bool]:
     attempted when the string is close to the format — a trailing
     4-char block is treated as the digit zone, the middle single char
     as the province digit, the rest as letter zones.
+
+    format_valid additionally requires the leading letters to be a real
+    zone code (VALID_PROVINCE_CODES) and the middle letters a real
+    vehicle-category code (VALID_CATEGORY_CODES): structure alone lets
+    accidentally well-formed garbage through (e.g. 'LA2TA1282' — LA is
+    no zone; 'NA8DNA6577' — DNA is no category).
     """
-    if PLATE_RE.match(text):
+    m = PLATE_RE.match(text)
+    if (m and m.group(1) in VALID_PROVINCE_CODES
+            and m.group(3) in VALID_CATEGORY_CODES):
         return text, True
 
     if len(text) < 6 or len(text) > 12:
@@ -80,10 +116,39 @@ def snap_to_plate_grammar(text: str) -> Tuple[str, bool]:
         num = m.group(2).translate(_TO_DIGIT)
         p2 = m.group(3).translate(_TO_LETTER)
         candidate = f"{p1}{num}{p2}{tail}"
-        if PLATE_RE.match(candidate):
+        cm = PLATE_RE.match(candidate)
+        if (cm and cm.group(1) in VALID_PROVINCE_CODES
+                and cm.group(3) in VALID_CATEGORY_CODES):
             return candidate, True
 
     return head + tail, False
+
+
+def classify_plate_read(text: str) -> str:
+    """
+    Read-completeness label for a (consensus) plate text:
+
+      "full"    — grammar-valid zonal plate: PLATE_RE structure with a
+                  real zone code and a real vehicle-category code.
+      "digits"  — the trailing 4-digit registration block is present
+                  but the letter zones aren't grammar-valid (garbled
+                  transliteration, or a provincial-format body like
+                  '002JA8480' whose digits-first layout PLATE_RE does
+                  not model). Registration digits are the most
+                  OCR-reliable part of Nepali plates, so this is still
+                  a usable identification.
+      "partial" — no reliable registration block.
+
+    A quality LABEL, deliberately not a gate: every tracked vehicle is
+    counted and every stabilized consensus is logged; this only says
+    how complete the read is.
+    """
+    if not text:
+        return "partial"
+    _, valid = snap_to_plate_grammar(text)
+    if valid:
+        return "full"
+    return "digits" if re.search(r'\d{4}$', text) else "partial"
 
 
 class FastPlateReader:
@@ -154,7 +219,17 @@ class FastPlateReader:
                 if self._line_empty(line_results[1]) or not any(
                     ch.isdigit() for ch in line_results[1][0]
                 ):
-                    res = self._recognize_strip(strips[1], digits_only=True)
+                    # When any line decoded as Devanagari, the plate is
+                    # Devanagari-script — restrict the digit retry to
+                    # ०-९ so the decoder cannot emit a Latin '8' for ४
+                    # (the measured cross-script digit confusion).
+                    deva = any(
+                        not self._line_empty(r) and _DEVANAGARI_RE.search(r[0])
+                        for r in line_results
+                    )
+                    res = self._recognize_strip(
+                        strips[1], digits_only=True, devanagari_digits=deva
+                    )
                     if res is not None:
                         line_results[1] = res
 
@@ -218,6 +293,12 @@ class FastPlateReader:
             if format_valid:
                 return text, confidence
             if len(text) >= self.min_length and confidence >= self.conf_threshold:
+                # Partial reads (digits-only tails, garbled letter
+                # zones, provincial-format bodies PLATE_RE can't model)
+                # stay valid consensus input: the right-aligned char
+                # vote in VehicleRecord needs them as digit evidence.
+                # Read COMPLETENESS is judged on the stabilized
+                # consensus instead — see classify_plate_read().
                 return text, min(1.0, confidence)
             logger.debug(
                 f"reject: '{text}' conf={confidence:.2f} below "
@@ -252,14 +333,16 @@ class FastPlateReader:
         confs = [c for _, c in pairs]
 
         # Guard against reading the same text twice via a bad line
-        # split: if one line's text contains the other's, keep only
-        # the longer one.
+        # split — but only when the two reads are near-equal length AND
+        # one contains the other. A genuinely short line is often a
+        # substring of the other by coincidence (top 'BA' inside a
+        # bottom 'BA2JA3418') and must not be discarded.
         if len(texts) == 2:
             a, b = texts
-            if a in b:
-                texts = [b]
-            elif b in a:
-                texts = [a]
+            shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+            if (shorter and shorter in longer
+                    and len(shorter) > 0.6 * len(longer)):
+                texts = [longer]
 
         raw = "".join(texts)
         cleaned = clean_raw_reading(raw, self.min_length, self.max_length)
@@ -538,13 +621,20 @@ class FastPlateReader:
         return out
 
     def _recognize_strip(
-        self, strip: np.ndarray, digits_only: bool = False
+        self,
+        strip: np.ndarray,
+        digits_only: bool = False,
+        devanagari_digits: bool = False,
     ) -> Optional[Tuple[str, float]]:
         """
         Run EasyOCR's recognizer (no detection stage) on one line strip.
 
         digits_only constrains the decoder to digits for the bottom
         (registration-number) line — a large accuracy win there.
+        devanagari_digits further restricts that to ०-९ (for plates
+        whose other lines decoded as Devanagari): the allowlist is a
+        hard decode-time mask, so excluding Latin digits makes the
+        ४ -> '8' cross-script confusion impossible.
         """
         # contrast_ths=0 disables EasyOCR's low-contrast retry, which
         # silently re-runs the recognition model (doubling latency) on
@@ -557,7 +647,10 @@ class FastPlateReader:
             "contrast_ths": 0.0,
         }
         if digits_only:
-            kwargs["allowlist"] = "0123456789०१२३४५६७८९"
+            kwargs["allowlist"] = (
+                "०१२३४५६७८९" if devanagari_digits
+                else "0123456789०१२३४५६७८९"
+            )
 
         results = self.reader.recognize(strip, **kwargs)
         if not results:
