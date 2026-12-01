@@ -24,6 +24,7 @@ class VehicleRecord:
     """
 
     track_id: int
+    vehicle_class: str = "Vehicle"
     best_plate_text: Optional[str] = None
     best_confidence: float = 0.0
     plate_bbox: Optional[tuple] = None
@@ -76,14 +77,16 @@ class VehicleRecord:
         max_len = max(len(r) for r, _, _ in self.plate_history)
 
         # Votes are aligned from the RIGHT (registration digits are the
-        # most stable zone), weighted by confidence only.
+        # most stable zone). Grammar-valid ("full") reads carry 2.5x
+        # vote weight so one crisp read outvotes noisy partial reads.
         position_best = []    # best char per position, right to left
         position_total = []   # total vote weight per position
         for i in range(1, max_len + 1):
             char_weights = defaultdict(float)
             for r, conf, _ in self.plate_history:
                 if len(r) >= i:
-                    char_weights[r[-i]] += conf
+                    w = conf * (2.5 if classify_plate_read(r) == "full" else 1.0)
+                    char_weights[r[-i]] += w
             if not char_weights:
                 break
             position_best.append(
@@ -113,11 +116,14 @@ class VehicleRecord:
         if plate_bbox:
             self.plate_bbox = plate_bbox
 
-        # Consensus is noisy on the first few votes — wait until it has
-        # enough evidence before treating it as worth reporting. Without
-        # this, every wobble in the running consensus gets logged as a
-        # "new" plate reading for the same vehicle.
-        min_votes = getattr(config, "PLATE_MIN_VOTES_TO_CONFIRM", 3)
+        # Full grammar-valid plates and confident 4-digit registration reads
+        # confirm immediately on 1 vote; noisy partial scraps require
+        # PLATE_MIN_VOTES_TO_CONFIRM votes before cluttering the log.
+        new_q = classify_plate_read(cleaned_consensus)
+        min_votes = (
+            1 if (new_q == "full" or (new_q == "digits" and confidence >= 0.35))
+            else getattr(config, "PLATE_MIN_VOTES_TO_CONFIRM", 2)
+        )
         if len(self.plate_history) < min_votes:
             self.best_plate_text = cleaned_consensus
             self.pending_consensus = None
@@ -136,6 +142,14 @@ class VehicleRecord:
         if cleaned_consensus == self.best_plate_text:
             self.pending_consensus = None
             return False
+
+        # Allow a newly stabilized "full" grammar plate to immediately
+        # upgrade a previously logged "partial" or "digits" read.
+        prev_q = classify_plate_read(self.best_plate_text or "")
+        if new_q == "full" and prev_q != "full":
+            self.best_plate_text = cleaned_consensus
+            self.pending_consensus = None
+            return True
 
         if cleaned_consensus == self.pending_consensus:
             self.best_plate_text = cleaned_consensus

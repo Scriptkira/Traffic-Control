@@ -29,7 +29,17 @@ output/
 
 # Debug crops and images
 debug_crops/
+debug_crops*/
 scratch/
 scratch_*/
 vehicle_lower.jpg
 detected_*.jpg
+
+# Client software runtime data & packaging artifacts
+data/
+uploads/
+recordings/
+dist/
+build/
+*.spec
+.claude/

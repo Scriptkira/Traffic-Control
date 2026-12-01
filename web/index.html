@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ANPR Surveillance &amp; Plate Intelligence Console</title>
+  <link rel="stylesheet" href="/static/styles.css?v=5" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Institutional Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="agency-emblem" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="22" height="22" fill="none">
+            <path d="M16 3L27 7.5V15.5C27 22.3 22.2 27.6 16 29.5C9.8 27.6 5 22.3 5 15.5V7.5L16 3Z" stroke="#93c5fd" stroke-width="1.8" fill="rgba(37,99,235,0.18)"/>
+            <path d="M11.5 16.5L14.5 19.5L20.8 13" stroke="#e2e8f0" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">LPR Surveillance &amp; Evidence Console</div>
+          <div class="brand-sub">Automated Number Plate Recognition • Real-Time Vehicle Telemetry</div>
+        </div>
+      </div>
+
+      <div class="topbar-badges">
+        <span id="clock-badge" class="pill pill-mono">00:00:00</span>
+        <button id="btn-security" type="button" class="pill pill-ok pill-btn" title="Database Encryption &amp; Audit Log">
+          DB Encrypted (AES-256)
+        </button>
+        <span id="model-badge" class="pill pill-warn">Models Loading</span>
+        <span id="gpu-badge" class="pill pill-muted">GPU: Checking</span>
+        <span id="status-badge" class="pill pill-idle">Standby</span>
+        <span id="fps-badge" class="pill pill-mono">0.0 FPS</span>
+        <span id="res-badge" class="pill pill-mono">--</span>
+      </div>
+    </header>
+
+    <!-- Watchlist Hotlist Alert Bar -->
+    <div id="bolo-banner" class="bolo-banner hidden">
+      <span class="bolo-tag">WATCHLIST MATCH</span>
+      <span id="bolo-text" class="bolo-msg"></span>
+      <button id="bolo-dismiss" type="button" class="btn btn-sm btn-secondary">Dismiss</button>
+    </div>
+
+    <!-- Main 3-Column Operational Layout -->
+    <main class="workspace">
+      <!-- Left Column: Camera Source & Detection Thresholds -->
+      <aside class="panel sidebar">
+        <section class="card">
+          <div class="card-header-row">
+            <h2 class="card-title">Video &amp; Camera Input</h2>
+          </div>
+
+          <div class="tabs" id="source-tabs">
+            <button type="button" class="tab active" data-type="file">Video File</button>
+            <button type="button" class="tab" data-type="webcam">Camera</button>
+            <button type="button" class="tab" data-type="rtsp">RTSP Stream</button>
+          </div>
+
+          <div id="panel-file" class="source-panel">
+            <label class="field-label" for="file-select">Available Video Files</label>
+            <select id="file-select" class="input"></select>
+
+            <label class="field-label" for="file-path">Local File Path</label>
+            <div class="input-with-btn">
+              <input id="file-path" type="text" class="input" placeholder="C:\path\to\video.mp4" />
+              <button id="btn-browse-file" type="button" class="btn btn-secondary btn-sm">Browse</button>
+            </div>
+
+            <div class="upload-row">
+              <label class="btn btn-secondary btn-sm upload-btn">
+                Upload File
+                <input id="video-upload" type="file" accept=".mp4,.avi,.mov,.mkv,.webm" hidden />
+              </label>
+              <span id="upload-status" class="muted-text"></span>
+            </div>
+
+            <label class="check-row">
+              <input id="loop-checkbox" type="checkbox" />
+              <span>Loop playback continuously</span>
+            </label>
+          </div>
+
+          <div id="panel-webcam" class="source-panel hidden">
+            <label class="field-label" for="webcam-index">Camera Device Index</label>
+            <input id="webcam-index" type="number" min="0" max="16" value="0" class="input" />
+            <p class="helper-text">Use <code>0</code> for built-in webcam or <code>1+</code> for USB cameras.</p>
+          </div>
+
+          <div id="panel-rtsp" class="source-panel hidden">
+            <label class="field-label" for="rtsp-url">IP Camera RTSP URL</label>
+            <input
+              id="rtsp-url"
+              type="text"
+              class="input"
+              placeholder="rtsp://admin:password@192.168.1.100:554/stream1"
+            />
+            <p class="helper-text">Automatically reconnects if the camera stream drops.</p>
+          </div>
+
+          <div class="divider"></div>
+
+          <div class="form-row">
+            <label class="field-label" for="camera-id">Camera Identifier</label>
+            <input id="camera-id" type="text" class="input mono" value="CAM-01" />
+          </div>
+
+          <label class="check-row">
+            <input id="record-start-checkbox" type="checkbox" />
+            <span>Record annotated MP4 on start</span>
+          </label>
+
+          <div class="action-stack">
+            <button id="btn-start" type="button" class="btn btn-primary">Start Monitoring</button>
+            <div class="btn-row">
+              <button id="btn-pause" type="button" class="btn btn-secondary" disabled>Pause</button>
+              <button id="btn-stop" type="button" class="btn btn-danger" disabled>Stop</button>
+            </div>
+          </div>
+          <div id="session-error" class="error-banner hidden"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-header-row">
+            <h2 class="card-title">Detection Parameters</h2>
+            <label class="switch-label">
+              <input id="ocr-toggle" type="checkbox" checked />
+              <span>OCR Enabled</span>
+            </label>
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-header">
+              <span>Tripwire Position</span>
+              <span id="val-tripwire" class="mono">75%</span>
+            </div>
+            <input id="slider-tripwire" type="range" min="10" max="95" value="75" />
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-header">
+              <span>Vehicle Confidence</span>
+              <span id="val-vehicle-conf" class="mono">0.25</span>
+            </div>
+            <input id="slider-vehicle-conf" type="range" min="10" max="90" value="25" />
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-header">
+              <span>Plate Confidence</span>
+              <span id="val-plate-conf" class="mono">0.30</span>
+            </div>
+            <input id="slider-plate-conf" type="range" min="10" max="90" value="30" />
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-header">
+              <span>OCR Threshold</span>
+              <span id="val-ocr-conf" class="mono">0.25</span>
+            </div>
+            <input id="slider-ocr-conf" type="range" min="10" max="90" value="25" />
+          </div>
+
+          <div class="field-group" style="margin-top:8px;">
+            <label for="perf-mode-select">Performance Mode</label>
+            <select id="perf-mode-select" class="input">
+              <option value="auto" selected>Auto (60-120 FPS Target)</option>
+              <option value="turbo">Turbo 2x (Max Throughput)</option>
+              <option value="quality">Full Frame 1x (Zero Skip)</option>
+            </select>
+          </div>
+        </section>
+      </aside>
+
+      <!-- Center Column: Live Surveillance Monitor -->
+      <section class="center-stage">
+        <div class="video-card">
+          <div class="video-toolbar">
+            <div class="stream-meta">
+              <span class="live-dot" id="live-dot"></span>
+              <span id="source-label" class="source-name">No active video feed</span>
+              <span id="progress-label" class="mono muted-text"></span>
+            </div>
+            <div class="toolbar-actions">
+              <button id="btn-record-live" type="button" class="btn btn-secondary btn-sm">
+                Record: Off
+              </button>
+              <button id="btn-snapshot" type="button" class="btn btn-secondary btn-sm" disabled>
+                Snapshot
+              </button>
+              <button id="btn-fullscreen" type="button" class="btn btn-secondary btn-sm">
+                Fullscreen
+              </button>
+            </div>
+          </div>
+
+          <div class="video-viewport" id="video-viewport">
+            <img id="live-stream" src="/api/stream" alt="Live Camera Feed" />
+          </div>
+
+          <div class="progress-track">
+            <div id="progress-bar" class="progress-fill" style="width: 0%"></div>
+          </div>
+
+          <div class="intercept-ticker">
+            <span class="ticker-tag">LAST READ</span>
+            <span id="ticker-text" class="ticker-text mono">Waiting for vehicle plate read...</span>
+          </div>
+        </div>
+
+        <div class="card recordings-card">
+          <div class="card-header-row">
+            <h2 class="card-title">Recorded Evidence Files</h2>
+            <span id="rec-active-label" class="mono accent-red"></span>
+          </div>
+          <div id="recordings-list" class="recordings-list">
+            <span class="muted-text">No recordings saved yet.</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Column: Metrics, Plate Reads & Watchlist -->
+      <aside class="panel log-sidebar">
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-value" id="kpi-vehicles">0</div>
+            <div class="kpi-label">Vehicles Tracked</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value accent-green" id="kpi-plates">0</div>
+            <div class="kpi-label">Plates Detected</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value accent-blue" id="kpi-full">0</div>
+            <div class="kpi-label">Full Plate Reads</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value" id="kpi-active">0</div>
+            <div class="kpi-label">Active Tracks</div>
+          </div>
+        </div>
+
+        <section class="card log-card">
+          <div class="card-header-row">
+            <div class="tabs tabs-3" id="log-mode-tabs">
+              <button type="button" class="tab active" data-mode="live">Live Reads</button>
+              <button type="button" class="tab" data-mode="history">Database</button>
+              <button type="button" class="tab" data-mode="watchlist">Watchlist</button>
+            </div>
+            <div class="log-actions">
+              <a id="btn-export-csv" href="/api/logs/export" class="btn btn-secondary btn-sm">Export CSV</a>
+              <button id="btn-clear-logs" type="button" class="btn btn-secondary btn-sm">Clear</button>
+            </div>
+          </div>
+
+          <div id="filter-bar" class="filter-row">
+            <input id="log-search" type="text" class="input input-sm" placeholder="Search plate, camera, vehicle..." />
+            <select id="log-quality" class="input input-sm select-quality">
+              <option value="">All Reads</option>
+              <option value="full">Full Only</option>
+              <option value="digits">Digits</option>
+              <option value="partial">Partial</option>
+            </select>
+          </div>
+
+          <div id="watchlist-bar" class="watchlist-bar hidden">
+            <input id="bolo-plate-input" type="text" class="input input-sm mono" placeholder="Plate (e.g. BA1HA4099)" />
+            <input id="bolo-reason-input" type="text" class="input input-sm" placeholder="Reason / Case note" />
+            <button id="btn-add-bolo" type="button" class="btn btn-danger btn-sm">Add Alert</button>
+          </div>
+
+          <div id="plate-feed" class="plate-feed">
+            <div class="empty-feed">Confirmed license plate reads and cropped snapshots will appear here.</div>
+          </div>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Evidence Lightbox Modal -->
+  <div id="lightbox" class="lightbox hidden">
+    <div class="lightbox-inner">
+      <button id="lightbox-close" class="lightbox-close" type="button">&times;</button>
+      <img id="lightbox-img" src="" alt="Evidence Snapshot" />
+      <div id="lightbox-caption" class="lightbox-caption"></div>
+    </div>
+  </div>
+
+  <!-- Database Security & Audit Modal -->
+  <div id="security-modal" class="lightbox hidden">
+    <div class="modal-card">
+      <div class="card-header-row">
+        <h2 class="card-title">Database Security &amp; Audit Trail</h2>
+        <button id="security-close" class="lightbox-close static-close" type="button">&times;</button>
+      </div>
+      <div id="sec-integrity-box" class="sec-box">Verifying database integrity...</div>
+      <div class="divider"></div>
+      <h3 class="sub-title">MongoDB Connection (Local SCRAM-SHA-256 or Atlas TLS)</h3>
+      <div class="form-row">
+        <input id="mongo-uri-input" type="text" class="input mono" placeholder="mongodb://user:pass@127.0.0.1:27017/anpr_guard?authSource=admin" />
+        <div class="input-with-btn" style="margin-top:6px;">
+          <input id="mongo-db-input" type="text" class="input mono" value="anpr_guard" placeholder="Database name" />
+          <button id="btn-mongo-connect" type="button" class="btn btn-primary btn-sm">Connect MongoDB</button>
+        </div>
+      </div>
+      <div id="mongo-msg" class="muted-text" style="margin-top:6px;"></div>
+      <div class="divider"></div>
+      <h3 class="sub-title">Operator Access Password (PBKDF2-SHA256)</h3>
+      <div class="form-row">
+        <input id="sec-password" type="password" class="input" placeholder="Set password (minimum 4 characters)" />
+        <div class="btn-row" style="margin-top:8px;">
+          <button id="btn-sec-enable" type="button" class="btn btn-primary btn-sm">Enable / Update Password</button>
+          <button id="btn-sec-disable" type="button" class="btn btn-secondary btn-sm">Disable Lock</button>
+        </div>
+      </div>
+      <div id="sec-msg" class="muted-text" style="margin-top:6px;"></div>
+      <div class="divider"></div>
+      <div class="card-header-row">
+        <h3 class="sub-title">Security Audit Log</h3>
+        <button id="btn-sec-verify" type="button" class="btn btn-secondary btn-sm">Verify Integrity</button>
+      </div>
+      <div id="audit-list" class="audit-list"></div>
+    </div>
+  </div>
+
+  <!-- Operator Authentication Modal -->
+  <div id="login-overlay" class="lightbox hidden">
+    <div class="modal-card" style="max-width:380px;">
+      <h2 class="card-title">Authentication Required</h2>
+      <p class="helper-text" style="margin-bottom:12px;">Enter your operator password to access live camera feeds and encrypted plate records.</p>
+      <input id="login-password" type="password" class="input" placeholder="Operator password" />
+      <button id="btn-login" type="button" class="btn btn-primary" style="width:100%;margin-top:10px;">Sign In</button>
+      <div id="login-error" class="error-banner hidden"></div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=6"></script>
+</body>
+</html>

@@ -15,7 +15,7 @@ import logging
 import multiprocessing as mp
 import queue
 import threading
-from typing import Dict
+from typing import Callable, Dict, Optional
 
 import numpy as np
 import torch
@@ -31,6 +31,14 @@ from ui.log_panel import LogPanel
 logger = logging.getLogger(__name__)
 
 
+_COCO_VEHICLE_NAMES = {
+    2: "Car",
+    3: "Motorcycle",
+    5: "Bus",
+    7: "Truck",
+}
+
+
 class ANPRPipeline:
     """
     Main ANPR processing pipeline.
@@ -40,12 +48,21 @@ class ANPRPipeline:
     visual annotation, and logging.
     """
 
-    def __init__(self):
+    def __init__(
+        self,
+        no_ocr: bool = False,
+        include_log_panel: bool = True,
+        on_plate_event: Optional[Callable[[dict], None]] = None,
+    ):
         """Initialize all pipeline components."""
         logger.info("=" * 60)
         logger.info("Initializing ANPR Pipeline...")
         logger.info("=" * 60)
 
+        self.no_ocr = no_ocr
+        self.include_log_panel = include_log_panel
+        self.on_plate_event = on_plate_event
+        self.camera_id = config.CAMERA_ID
         if torch.cuda.is_available():
             # Autotune cuDNN kernels for the fixed input sizes used here —
             # worthwhile since detector input shapes repeat every frame.
@@ -78,21 +95,26 @@ class ANPRPipeline:
         # _apply_ocr_results().
         self._ocr_in: mp.Queue = mp.Queue(maxsize=8)
         self._ocr_out: mp.Queue = mp.Queue()
-        self._ocr_proc = mp.Process(
-            target=plate_ocr_process_main,
-            args=(
-                self._ocr_in,
-                self._ocr_out,
-                logging.getLogger().getEffectiveLevel(),
-            ),
-            daemon=True,
-        )
-        self._ocr_proc.start()
-        logger.info("Waiting for OCR process to load its models...")
-        kind, _ = self._ocr_out.get(timeout=300)
-        if kind != "ready":
-            raise RuntimeError(f"OCR process sent unexpected message: {kind}")
-        logger.info("OCR process ready.")
+        self._ocr_proc = None
+
+        if not self.no_ocr:
+            self._ocr_proc = mp.Process(
+                target=plate_ocr_process_main,
+                args=(
+                    self._ocr_in,
+                    self._ocr_out,
+                    logging.getLogger().getEffectiveLevel(),
+                ),
+                daemon=True,
+            )
+            self._ocr_proc.start()
+            logger.info("Waiting for OCR process to load its models...")
+            kind, _ = self._ocr_out.get(timeout=300)
+            if kind != "ready":
+                raise RuntimeError(f"OCR process sent unexpected message: {kind}")
+            logger.info("OCR process ready.")
+        else:
+            logger.info("OCR process disabled (--no-ocr).")
 
         # Async vehicle detection: the detector runs continuously on its
         # own thread, always on the newest frame (frames it can't keep up
@@ -117,6 +139,7 @@ class ANPRPipeline:
         self,
         frame: np.ndarray,
         hires_frame: np.ndarray = None,
+        copy_frame: bool = True,
     ) -> np.ndarray:
         """
         Process a single video frame through the complete pipeline.
@@ -126,6 +149,9 @@ class ANPRPipeline:
             hires_frame: Optional original full-resolution frame. When
                 provided, OCR crops are cut from it instead of `frame`,
                 so downscaled processing doesn't cost plate readability.
+            copy_frame: Copy `frame` before drawing annotations. Set False
+                when caller transfers exclusive ownership of `frame` (e.g.
+                FramePrefetcher ring buffer) to skip a ~2ms copy per frame.
 
         Returns:
             Annotated frame with log panel appended.
@@ -135,22 +161,28 @@ class ANPRPipeline:
         scale = getattr(config, "OUTPUT_SCALE", 1.0)
 
         # ── Step 0: Apply plate readings the OCR process finished ──
-        self._apply_ocr_results()
+        if not self.no_ocr:
+            self._apply_ocr_results()
 
         # ── Step 1: Async vehicle detection ──
-        # Hand the newest frame to the detector thread and consume a
-        # finished result if one is ready. When no fresh result exists,
-        # pass no detections so the tracker coasts on velocity-based
-        # Kalman prediction (see SORTTracker's coast_frames) instead of
-        # being "corrected" toward a stale bbox.
+        # Hand a clean frame to the detector thread ONLY when it has
+        # finished its cadence interval and is ready for new work, so we
+        # avoid copying/passing frames that the detector would discard.
+        dispatched_det = False
         with self._det_lock:
-            self._det_pending = frame
+            if getattr(self, "_det_need_frame", True):
+                self._det_pending = (
+                    frame.copy() if (not copy_frame and scale == 1.0) else frame
+                )
+                self._det_need_frame = False
+                dispatched_det = True
             if self._det_result_fresh:
                 detections = self._det_result
                 self._det_result_fresh = False
             else:
                 detections = []
-        self._det_event.set()
+        if dispatched_det:
+            self._det_event.set()
 
         if detections:
             logger.debug(
@@ -167,7 +199,7 @@ class ANPRPipeline:
 
         # ── Step 3: Create upscaled frame for drawing ──
         if scale == 1.0:
-            annotated_frame = frame.copy()
+            annotated_frame = frame.copy() if copy_frame else frame
         else:
             annotated_frame = cv2.resize(
                 frame,
@@ -196,6 +228,7 @@ class ANPRPipeline:
         hires_scale = hires_frame.shape[1] / w if hires_frame is not None else 1.0
         projected_by_idx = {}  # idx-in-tracked_objects -> cached plate bbox or None
 
+        ocr_candidates = []
         for idx, tracked in enumerate(tracked_objects):
             track_id = tracked.track_id
             bbox = tracked.bbox
@@ -207,25 +240,41 @@ class ANPRPipeline:
             # Get or create vehicle record
             if track_id not in self.vehicle_records:
                 self.vehicle_records[track_id] = VehicleRecord(
-                    track_id=track_id
+                    track_id=track_id,
+                    vehicle_class=_COCO_VEHICLE_NAMES.get(tracked.class_id, "Vehicle"),
                 )
 
             record = self.vehicle_records[track_id]
             record.update_position(bbox)
 
-            confirmed = record.has_plate and record.best_confidence >= plate_confirm_conf
-            run_ocr = (
-                not confirmed
-                and ocr_reads_done < ocr_budget
-                and (self.frame_count + track_id) % ocr_every == 0
+            confirmed = (
+                record.has_plate
+                and record.plate_quality == "full"
+                and record.best_confidence >= plate_confirm_conf
             )
-
-            if run_ocr and self._enqueue_plate_work(
-                track_id, bbox, frame, hires_frame, hires_scale, tracked_objects
+            bw = max(0, bbox[2] - bbox[0])
+            bh = max(0, bbox[3] - bbox[1])
+            if (
+                not self.no_ocr
+                and not confirmed
+                and bw >= 60
+                and bh >= 50
+                and (self.frame_count + track_id) % ocr_every == 0
             ):
-                ocr_reads_done += 1
+                # Prioritize largest/closest foreground vehicles for OCR budget
+                ocr_candidates.append((bw * bh, track_id, bbox))
 
             projected_by_idx[idx] = record.project_plate_bbox(bbox)
+
+        if ocr_candidates:
+            ocr_candidates.sort(reverse=True)
+            for _, track_id, bbox in ocr_candidates:
+                if ocr_reads_done >= ocr_budget:
+                    break
+                if self._enqueue_plate_work(
+                    track_id, bbox, frame, hires_frame, hires_scale, tracked_objects
+                ):
+                    ocr_reads_done += 1
 
         # ── Step 4b: Per-vehicle annotation ──
 
@@ -284,9 +333,11 @@ class ANPRPipeline:
         self.annotator.draw_tripwire(annotated_frame, config.TRIPWIRE_Y_RATIO, is_alert=any_crossing, scale=scale)
 
         # ── Step 7: Render log panel ──
-        annotated = self.log_panel.render(annotated_frame, scale=scale)
+        if self.include_log_panel:
+            annotated = self.log_panel.render(annotated_frame, scale=scale)
+            return annotated
 
-        return annotated
+        return annotated_frame
 
     def _detect_worker(self):
         """
@@ -319,6 +370,9 @@ class ANPRPipeline:
             leftover = min_interval - (_time.perf_counter() - started)
             if leftover > 0:
                 _time.sleep(leftover)
+
+            with self._det_lock:
+                self._det_need_frame = True
 
     def _enqueue_plate_work(
         self,
@@ -384,7 +438,11 @@ class ANPRPipeline:
             if kind != "plate":
                 continue
 
-            track_id, plate_text, confidence, plate_bbox, vehicle_bbox = payload
+            if len(payload) >= 6:
+                track_id, plate_text, confidence, plate_bbox, vehicle_bbox, crop_jpeg = payload[:6]
+            else:
+                track_id, plate_text, confidence, plate_bbox, vehicle_bbox = payload
+                crop_jpeg = None
             record = self.vehicle_records.get(track_id)
             if record is None:
                 continue
@@ -400,18 +458,33 @@ class ANPRPipeline:
                     vehicle_id=track_id,
                     plate_text=record.best_plate_text,
                     confidence=record.best_confidence,
+                    camera_id=self.camera_id,
                 )
+                quality_code = record.plate_quality
                 quality = {
                     "full": "full plate confirmed",
                     "digits": "digits confirmed, letters uncertain",
                     "partial": "partial read",
-                }[record.plate_quality]
+                }[quality_code]
                 logger.info(
                     f"Plate detected — ID:{track_id} "
                     f"Plate:{record.best_plate_text} "
                     f"[{quality}] "
                     f"Conf:{confidence:.2f}"
                 )
+                if self.on_plate_event is not None:
+                    try:
+                        self.on_plate_event({
+                            "track_id": track_id,
+                            "vehicle_class": record.vehicle_class,
+                            "plate_text": record.best_plate_text,
+                            "quality": quality_code,
+                            "confidence": float(record.best_confidence),
+                            "camera_id": self.camera_id,
+                            "crop_jpeg": crop_jpeg,
+                        })
+                    except Exception as e:
+                        logger.warning(f"on_plate_event callback failed: {e}")
             else:
                 # The read reached consensus voting but didn't (yet)
                 # change the logged text — make that visible so reads
@@ -442,6 +515,62 @@ class ANPRPipeline:
                 f"Vehicle ID:{record.track_id} crossed tripwire"
             )
 
+    def reset_session(self, camera_id: Optional[str] = None):
+        """Reset per-source state (tracks, records, logs) without reloading models."""
+        self.tracker.reset()
+        self.vehicle_records.clear()
+        self.log_panel.clear()
+        self.frame_count = 0
+        if camera_id:
+            self.camera_id = camera_id
+
+        with self._det_lock:
+            self._det_pending = None
+            self._det_result = None
+            self._det_result_fresh = False
+            self._det_need_frame = True
+
+        for q in (self._ocr_in, self._ocr_out):
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+
+    def update_runtime_config(
+        self,
+        tripwire_y_ratio: Optional[float] = None,
+        vehicle_conf: Optional[float] = None,
+        plate_conf: Optional[float] = None,
+        ocr_conf: Optional[float] = None,
+        ocr_enabled: Optional[bool] = None,
+    ):
+        """Update tunable detection/OCR/tripwire settings live."""
+        if tripwire_y_ratio is not None:
+            config.TRIPWIRE_Y_RATIO = max(0.05, min(0.95, float(tripwire_y_ratio)))
+        if vehicle_conf is not None:
+            v = max(0.05, min(0.95, float(vehicle_conf)))
+            config.VEHICLE_CONFIDENCE = v
+            self.vehicle_detector.confidence = v
+        if ocr_enabled is not None and self._ocr_proc is not None:
+            self.no_ocr = not bool(ocr_enabled)
+
+        ocr_cfg = {}
+        if plate_conf is not None:
+            p = max(0.05, min(0.95, float(plate_conf)))
+            config.PLATE_CONFIDENCE = p
+            ocr_cfg["plate_conf"] = p
+        if ocr_conf is not None:
+            o = max(0.05, min(0.95, float(ocr_conf)))
+            config.OCR_CONFIDENCE_THRESHOLD = o
+            ocr_cfg["ocr_conf"] = o
+
+        if ocr_cfg and self._ocr_proc is not None:
+            try:
+                self._ocr_in.put_nowait(("__config__", ocr_cfg))
+            except queue.Full:
+                pass
+
     def shutdown(self):
         """
         Stop the OCR child process cleanly: send the None sentinel, join,
@@ -449,17 +578,18 @@ class ANPRPipeline:
         this the daemon process is killed mid-read at interpreter exit,
         which can leave the parent's queue feeder threads blocked.
         """
-        try:
-            self._ocr_in.put(None, timeout=1.0)
-        except queue.Full:
-            pass
-        self._ocr_proc.join(timeout=5.0)
-        if self._ocr_proc.is_alive():
-            logger.warning("OCR process didn't exit in time — terminating.")
-            self._ocr_proc.terminate()
-            self._ocr_proc.join(timeout=2.0)
-        self._ocr_in.cancel_join_thread()
-        self._ocr_out.cancel_join_thread()
+        if self._ocr_proc is not None:
+            try:
+                self._ocr_in.put(None, timeout=1.0)
+            except queue.Full:
+                pass
+            self._ocr_proc.join(timeout=5.0)
+            if self._ocr_proc.is_alive():
+                logger.warning("OCR process didn't exit in time — terminating.")
+                self._ocr_proc.terminate()
+                self._ocr_proc.join(timeout=2.0)
+            self._ocr_in.cancel_join_thread()
+            self._ocr_out.cancel_join_thread()
 
     def get_stats(self) -> dict:
         """Return pipeline statistics."""

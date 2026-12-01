@@ -33,6 +33,7 @@ class TrackedObject:
     track_id: int
     bbox: tuple          # (x1, y1, x2, y2) — current estimated bbox
     confidence: float
+    class_id: int = 2
     hits: int = 0        # Total number of matched detections
     age: int = 0         # Frames since last matched detection
     is_confirmed: bool = False
@@ -174,6 +175,7 @@ class SORTTracker:
         self._hits = np.zeros(0, dtype=int)
         self._age = np.zeros(0, dtype=int)
         self._tsu = np.zeros(0, dtype=int)  # time since update
+        self._cls = np.zeros(0, dtype=int)
         self._next_id = 1
 
         logger.info(
@@ -195,6 +197,7 @@ class SORTTracker:
         self._hits = np.zeros(0, dtype=int)
         self._age = np.zeros(0, dtype=int)
         self._tsu = np.zeros(0, dtype=int)
+        self._cls = np.zeros(0, dtype=int)
         self._next_id = 1
 
     # ── Batched Kalman steps ────────────────────────────────────────
@@ -238,7 +241,7 @@ class SORTTracker:
         self._hits[track_idx] += 1
         self._tsu[track_idx] = 0
 
-    def _add_tracks(self, Z: np.ndarray):
+    def _add_tracks(self, Z: np.ndarray, cls_ids: np.ndarray):
         """Create new tracks from unmatched measurements (M, 4)."""
         m = len(Z)
         if m == 0:
@@ -254,6 +257,7 @@ class SORTTracker:
         self._hits = np.concatenate([self._hits, np.ones(m, dtype=int)])
         self._age = np.concatenate([self._age, np.zeros(m, dtype=int)])
         self._tsu = np.concatenate([self._tsu, np.zeros(m, dtype=int)])
+        self._cls = np.concatenate([self._cls, cls_ids])
 
     def _keep(self, mask: np.ndarray):
         """Drop tracks where mask is False."""
@@ -263,6 +267,7 @@ class SORTTracker:
         self._hits = self._hits[mask]
         self._age = self._age[mask]
         self._tsu = self._tsu[mask]
+        self._cls = self._cls[mask]
 
     # ── Public API ──────────────────────────────────────────────────
 
@@ -283,6 +288,9 @@ class SORTTracker:
         det_bboxes = np.array(
             [list(d.bbox) for d in detections], dtype=float
         ) if detections else np.empty((0, 4))
+        det_classes = np.array(
+            [int(getattr(d, "class_id", 2)) for d in detections], dtype=int
+        ) if detections else np.empty(0, dtype=int)
 
         # Step 3: Match detections to tracks using IoU + Hungarian
         matched, unmatched_dets = self._associate(det_bboxes)
@@ -292,10 +300,11 @@ class SORTTracker:
             t_idx = np.array([t for t, _ in matched], dtype=int)
             d_idx = np.array([d for _, d in matched], dtype=int)
             self._update_matched(t_idx, _bboxes_to_z(det_bboxes[d_idx]))
+            self._cls[t_idx] = det_classes[d_idx]
 
         # Step 5: Create new tracks for unmatched detections
         if len(unmatched_dets):
-            self._add_tracks(_bboxes_to_z(det_bboxes[unmatched_dets]))
+            self._add_tracks(_bboxes_to_z(det_bboxes[unmatched_dets]), det_classes[unmatched_dets])
 
         # Step 6: Remove dead tracks
         self._keep(self._tsu <= self.max_age)
@@ -316,6 +325,7 @@ class SORTTracker:
                     track_id=int(self._ids[i]),
                     bbox=tuple(bboxes[row]),
                     confidence=1.0,
+                    class_id=int(self._cls[i]),
                     hits=int(self._hits[i]),
                     age=int(self._age[i]),
                     is_confirmed=True,

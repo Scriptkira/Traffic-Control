@@ -21,6 +21,7 @@ on format-valid plates. Same interface as PlateReader: read(crop) ->
 """
 
 import logging
+import os
 import re
 from typing import List, Optional, Tuple
 
@@ -34,8 +35,24 @@ from utils.device import resolve_device
 logger = logging.getLogger(__name__)
 
 # Nepali plate structure: province letters, province number,
-# category letters, 4-digit registration number.
-PLATE_RE = re.compile(r'^([A-Z]{1,4})(\d{1,2})([A-Z]{1,4})(\d{4})$')
+# category letters, 3-4 digit registration number (e.g. BA1HA4099, BA47PA778).
+PLATE_RE = re.compile(r'^([A-Z]{1,4})(\d{1,2})([A-Z]{1,4})(\d{3,4})$')
+
+# Provincial-era plates (post-2017 embossed/painted, ~40% of the demo
+# fleet): a header line naming the province (e.g. बागमती प्रदेश ०१)
+# above a digits-first body — [2-3 digit lot][category][4 digits],
+# e.g. ००२ज ८४८० -> 002JA8480. The body alone identifies the vehicle
+# within its province.
+PROVINCIAL_RE = re.compile(r'^(\d{2,3})([A-Z]{1,4})(\d{4})$')
+
+# Transliterated fragments of the provincial header line — the header
+# is metadata, not plate identity, and merging it into the read
+# produced strings like '00SHAGAJATI6880' for plate 002JA8480.
+_PLATE_HEADER_RE = re.compile(r'PRADE|PADESH|RADESH|BAGAMAT|BAGMAT')
+
+# Bus route / destination signboards in Kathmandu footage that YOLO
+# occasionally boxes as plates (e.g. '२ सिनमंगल' -> '2SANAMAGALA').
+_SIGNBOARD_RE = re.compile(r'SINAMANG|SANAMAG|MAGALA|RATNAP|KALANK|SAMAKH')
 
 # The zone codes that can legitimately open a Nepali plate, romanized
 # the same way ocr/text_normalize.py transliterates them. These are the
@@ -98,45 +115,59 @@ def snap_to_plate_grammar(text: str) -> Tuple[str, bool]:
             and m.group(3) in VALID_CATEGORY_CODES):
         return text, True
 
+    m = PROVINCIAL_RE.match(text)
+    if m and m.group(2) in VALID_CATEGORY_CODES:
+        return text, True
+
     if len(text) < 6 or len(text) > 12:
         return text, False
 
-    # Assume last 4 chars are the registration digits.
-    head, tail = text[:-4], text[-4:]
-    tail = tail.translate(_TO_DIGIT)
-    if not tail.isdigit():
-        return text, False
+    # Try 4-digit registration tail first, then 3-digit (older 2-wheeler plates).
+    for tail_len in (4, 3):
+        if len(text) < tail_len + 3:
+            continue
+        head, tail = text[:-tail_len], text[-tail_len:]
+        tail = tail.translate(_TO_DIGIT)
+        if not tail.isdigit():
+            continue
 
-    # Head should be letters-digit(s)-letters. Fix obvious confusions:
-    # a digit sandwiched between letters is the province number; other
-    # positions are letters. Only unambiguous look-alikes qualify.
-    m = re.match(r'^([A-Z018]{1,4}?)([\dOIL]{1,2})([A-Z018]{1,4})$', head)
-    if m:
-        p1 = m.group(1).translate(_TO_LETTER)
-        num = m.group(2).translate(_TO_DIGIT)
-        p2 = m.group(3).translate(_TO_LETTER)
-        candidate = f"{p1}{num}{p2}{tail}"
-        cm = PLATE_RE.match(candidate)
-        if (cm and cm.group(1) in VALID_PROVINCE_CODES
-                and cm.group(3) in VALID_CATEGORY_CODES):
-            return candidate, True
+        # Zonal head: letters-digit(s)-letters.
+        m = re.match(r'^([A-Z018]{1,4}?)([\dOIL]{1,2})([A-Z018]{1,4})$', head)
+        if m:
+            p1 = m.group(1).translate(_TO_LETTER)
+            num = m.group(2).translate(_TO_DIGIT)
+            p2 = m.group(3).translate(_TO_LETTER)
+            candidate = f"{p1}{num}{p2}{tail}"
+            cm = PLATE_RE.match(candidate)
+            if (cm and cm.group(1) in VALID_PROVINCE_CODES
+                    and cm.group(3) in VALID_CATEGORY_CODES):
+                return candidate, True
 
-    return head + tail, False
+        # Provincial head: digits-letters (4-digit registration only).
+        if tail_len == 4:
+            m = re.match(r'^([\dOIL]{2,3})([A-Z018]{1,4})$', head)
+            if m:
+                num = m.group(1).translate(_TO_DIGIT)
+                cat = m.group(2).translate(_TO_LETTER)
+                candidate = f"{num}{cat}{tail}"
+                cm = PROVINCIAL_RE.match(candidate)
+                if cm and cm.group(2) in VALID_CATEGORY_CODES:
+                    return candidate, True
+
+    return text, False
 
 
 def classify_plate_read(text: str) -> str:
     """
     Read-completeness label for a (consensus) plate text:
 
-      "full"    — grammar-valid zonal plate: PLATE_RE structure with a
-                  real zone code and a real vehicle-category code.
-      "digits"  — the trailing 4-digit registration block is present
-                  but the letter zones aren't grammar-valid (garbled
-                  transliteration, or a provincial-format body like
-                  '002JA8480' whose digits-first layout PLATE_RE does
-                  not model). Registration digits are the most
-                  OCR-reliable part of Nepali plates, so this is still
-                  a usable identification.
+      "full"    — grammar-valid plate: zonal (PLATE_RE + real zone +
+                  category codes) or provincial body (PROVINCIAL_RE +
+                  real category code, e.g. 002JA8480).
+      "digits"  — a trailing 4-digit registration block is present but
+                  the rest isn't grammar-valid (garbled letter zones).
+                  Registration digits are the most OCR-reliable part
+                  of Nepali plates, so this is still usable.
       "partial" — no reliable registration block.
 
     A quality LABEL, deliberately not a gate: every tracked vehicle is
@@ -169,11 +200,18 @@ class FastPlateReader:
             f"Initializing FastPlateReader (languages={langs}, gpu={use_gpu}, "
             f"recognition-only — CRAFT detection bypassed)..."
         )
+        easyocr_dir = os.path.join(config.MODELS_DIR, "easyocr")
+        reader_kwargs = {"verbose": False}
+        if os.path.isdir(easyocr_dir):
+            reader_kwargs["model_storage_directory"] = easyocr_dir
+            reader_kwargs["download_enabled"] = False
         try:
-            self.reader = easyocr.Reader(langs, gpu=use_gpu, verbose=False)
+            self.reader = easyocr.Reader(langs, gpu=use_gpu, **reader_kwargs)
+            self.en_reader = easyocr.Reader(["en"], gpu=use_gpu, detector=False, **reader_kwargs)
         except Exception as e:
             logger.warning(f"EasyOCR GPU init failed, trying CPU: {e}")
-            self.reader = easyocr.Reader(langs, gpu=False, verbose=False)
+            self.reader = easyocr.Reader(langs, gpu=False, **reader_kwargs)
+            self.en_reader = easyocr.Reader(["en"], gpu=False, detector=False, **reader_kwargs)
 
         self.min_length = config.OCR_MIN_PLATE_LENGTH
         self.max_length = config.OCR_MAX_PLATE_LENGTH
@@ -250,6 +288,18 @@ class FastPlateReader:
                     )
                     line_results = [whole]
 
+            if len(line_results) == 2 and not self._line_empty(line_results[0]):
+                # Provincial plates carry a header line (बागमती प्रदेश ०१)
+                # above the registration body. The header is metadata,
+                # not identity — merged in, it produced reads like
+                # '00SHAGAJATI6880' for plate 002JA8480. Drop it.
+                head_txt = clean_raw_reading(line_results[0][0], 1, 64) or ""
+                if _PLATE_HEADER_RE.search(head_txt):
+                    logger.debug(
+                        f"dropped provincial header line '{head_txt}'"
+                    )
+                    line_results = [line_results[1]]
+
             pairs = [r for r in line_results if not self._line_empty(r)]
             if not pairs:
                 logger.debug(
@@ -281,6 +331,45 @@ class FastPlateReader:
                 rescored = self._score_lines(strong)
                 if rescored is not None:
                     scored = rescored
+
+            if scored is not None and scored[2]:
+                return scored[0], scored[1]
+
+            # Fast pass did not produce a format-valid plate.
+            # On close-up readable crops (plate_crop.shape[0] >= 40), try:
+            # 1) Dedicated English recognizer on the same strips (catches
+            #    Latin plates where the Devanagari model confused I/1/B/8).
+            deva_detected = any(
+                _DEVANAGARI_RE.search(t) for t, _ in pairs
+            )
+            if not deva_detected and plate_crop.shape[0] >= 40:
+                en_pairs = self._recognize_en_strips(strips)
+                en_scored = self._score_lines(en_pairs) if en_pairs else None
+                if en_scored is not None and en_scored[2]:
+                    return en_scored[0], en_scored[1]
+                if en_scored is not None and (
+                    scored is None or (len(en_scored[0]), en_scored[1]) > (len(scored[0]), scored[1])
+                ):
+                    scored = en_scored
+
+            # 2) If still not format-valid on a genuinely close-up tall crop
+            #    (using ORIGINAL crop height, not upscaled gray, so tiny
+            #    16-40px crops never trigger heavy CRAFT detection), run
+            #    CRAFT line detection fallback.
+            if (
+                plate_crop.shape[0] >= 55
+                and plate_crop.shape[1] >= 80
+                and len(strips) == 1
+                and (scored is None or not scored[2])
+            ):
+                craft_scored = self._craft_fallback(gray)
+                if craft_scored is not None:
+                    if craft_scored[2]:
+                        return craft_scored[0], craft_scored[1]
+                    if not deva_detected and (
+                        scored is None or (len(craft_scored[0]), craft_scored[1]) > (len(scored[0]), scored[1])
+                    ):
+                        scored = craft_scored
 
             if scored is None:
                 logger.debug(
@@ -346,7 +435,7 @@ class FastPlateReader:
 
         raw = "".join(texts)
         cleaned = clean_raw_reading(raw, self.min_length, self.max_length)
-        if not cleaned:
+        if not cleaned or _SIGNBOARD_RE.search(cleaned):
             return None
 
         confidence = float(np.mean(confs))
@@ -435,25 +524,28 @@ class FastPlateReader:
         if h < 40:  # too short to hold two readable lines
             return [self._tighten(gray)]
 
-        _, binary = cv2.threshold(
-            gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
-        )
-        binary = self._strip_frame_ink(binary)
+        tall = (w / max(1, h)) < 2.2
+        thresh_modes = [cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU]
+        if np.median(gray) < 115:
+            # Dark-background plates (red/black Nepali plates) have light text.
+            thresh_modes.append(cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
-        split = self._valley_split(binary)
-        if split is None:
-            gray_lvl, binary_lvl = self._shear_level(gray, binary)
-            if gray_lvl is not None:
-                split = self._valley_split(binary_lvl)
-                if split is not None:
-                    gray = gray_lvl
-        if split is None:
-            return [self._tighten(gray)]
+        for mode in thresh_modes:
+            _, binary = cv2.threshold(gray, 0, 255, mode)
+            binary = self._strip_frame_ink(binary)
+            split = self._valley_split(binary, tall=tall)
+            if split is None:
+                gray_lvl, binary_lvl = self._shear_level(gray, binary, tall=tall)
+                if gray_lvl is not None:
+                    split = self._valley_split(binary_lvl, tall=tall)
+                    if split is not None:
+                        gray = gray_lvl
+            if split is not None:
+                top, bottom = gray[:split], gray[split:]
+                if top.shape[0] >= 12 and bottom.shape[0] >= 12:
+                    return [self._tighten(top), self._tighten(bottom)]
 
-        top, bottom = gray[:split], gray[split:]
-        if top.shape[0] < 12 or bottom.shape[0] < 12:
-            return [self._tighten(gray)]
-        return [self._tighten(top), self._tighten(bottom)]
+        return [self._tighten(gray)]
 
     @staticmethod
     def _strip_frame_ink(binary: np.ndarray) -> np.ndarray:
@@ -482,7 +574,7 @@ class FastPlateReader:
         return out
 
     @staticmethod
-    def _valley_split(binary: np.ndarray) -> Optional[int]:
+    def _valley_split(binary: np.ndarray, tall: bool = False) -> Optional[int]:
         """
         Find the row separating two text lines in an ink mask, or None.
 
@@ -498,21 +590,25 @@ class FastPlateReader:
         kernel = np.ones(5) / 5.0
         profile = np.convolve(profile, kernel, mode="same")
 
-        lo, hi = int(h * 0.30), int(h * 0.70)
+        lo, hi = int(h * 0.25), int(h * 0.75)
         band = profile[lo:hi]
         if band.size == 0 or profile.max() <= 0:
             return None
         split = lo + int(np.argmin(band))
 
-        if profile[split] > 0.15 * profile.max():
+        max_val = profile.max()
+        valley_limit = 0.42 if (tall and h >= 60) else 0.15
+        peak_limit = 0.55 if (tall and h >= 60) else 0.40
+
+        if profile[split] > valley_limit * max_val:
             return None
         top_peak = profile[:split].max() if split > 0 else 0
         bot_peak = profile[split:].max() if split < h else 0
-        if min(top_peak, bot_peak) < 0.40 * profile.max():
+        if min(top_peak, bot_peak) < peak_limit * max_val:
             return None
         return split
 
-    def _shear_level(self, gray: np.ndarray, binary: np.ndarray):
+    def _shear_level(self, gray: np.ndarray, binary: np.ndarray, tall: bool = False):
         """
         Search vertical shear angles (±~17°) for the one that opens the
         deepest ink-free valley between two text lines, and return the
@@ -538,7 +634,7 @@ class FastPlateReader:
             if profile.max() <= 0:
                 continue
             bh = b.shape[0]
-            band = profile[int(bh * 0.30):int(bh * 0.70)]
+            band = profile[int(bh * 0.25):int(bh * 0.75)]
             if band.size == 0:
                 continue
             ratio = band.min() / profile.max()
@@ -550,10 +646,86 @@ class FastPlateReader:
                 )
                 best = (g, b, ratio)
 
-        if best[2] <= 0.15:  # same gate _valley_split applies
+        gate = 0.40 if (tall and h >= 60) else 0.15
+        if best[2] <= gate:
             logger.debug(f"shear-leveled two-line split (valley {best[2]:.2f})")
             return best[0], best[1]
         return None, None
+
+    def _recognize_en_strips(
+        self, strips: List[np.ndarray]
+    ) -> List[Tuple[str, float]]:
+        """Run the dedicated English recognizer on line strips."""
+        out: List[Tuple[str, float]] = []
+        for s in strips:
+            res = self.en_reader.recognize(
+                s, detail=1, paragraph=False, batch_size=2, contrast_ths=0.0
+            )
+            if not res:
+                continue
+            res = sorted(res, key=lambda r: min(p[0] for p in r[0]))
+            txt = "".join(r[1] for r in res)
+            conf = float(np.mean([r[2] for r in res]))
+            if txt.strip():
+                out.append((txt, conf))
+        return out
+
+    def _craft_fallback(
+        self, gray: np.ndarray
+    ) -> Optional[Tuple[str, float, bool]]:
+        """
+        Targeted CRAFT line-detection rescue when projection splitting did
+        not yield a grammar-valid plate. Runs CRAFT once to localize boxes,
+        then tests both English and Devanagari+English recognizers.
+        """
+        try:
+            h_list, f_list = self.reader.detect(gray)
+            boxes = h_list[0] if h_list else []
+            free = f_list[0] if f_list else []
+            if not boxes and not free:
+                return None
+
+            best = None
+            for rec in (self.en_reader, self.reader):
+                results = rec.recognize(
+                    gray,
+                    horizontal_list=boxes,
+                    free_list=free,
+                    detail=1,
+                    paragraph=False,
+                    contrast_ths=0.0,
+                )
+                if not results:
+                    continue
+                results = sorted(
+                    results,
+                    key=lambda r: (
+                        (min(p[1] for p in r[0]) + max(p[1] for p in r[0])) / 2,
+                        min(p[0] for p in r[0]),
+                    ),
+                )
+                pairs = [
+                    (r[1], float(r[2]))
+                    for r in results
+                    if r[1] and r[1].strip() and float(r[2]) >= self._MIN_LINE_CONF
+                ]
+                if len(pairs) == 2:
+                    head_txt = clean_raw_reading(pairs[0][0], 1, 64) or ""
+                    if _PLATE_HEADER_RE.search(head_txt):
+                        pairs = [pairs[1]]
+                if not pairs:
+                    continue
+                scored = self._score_lines(pairs)
+                if scored is None:
+                    continue
+                if scored[2]:
+                    return scored
+                if best is None or (len(scored[0]), scored[1]) > (len(best[0]), best[1]):
+                    best = scored
+            return best
+        except Exception as e:
+            logger.debug(f"CRAFT fallback failed: {e}")
+            return None
 
     @staticmethod
     def _line_empty(result: Optional[Tuple[str, float]]) -> bool:

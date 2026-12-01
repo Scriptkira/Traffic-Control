@@ -105,7 +105,23 @@ The system works out of the box using OpenCV contour detection for plates. This 
 
 ## Usage
 
-### Basic usage (process the included demo video):
+### Desktop Software & Live Web Dashboard (Client-Ready):
+- **Desktop App**: Double-click `Start_ANPR_Desktop.bat` or run:
+  ```bash
+  python desktop_app.py
+  ```
+- **Live Web / Network Server** (accessible across LAN/clients on port `8000`): Double-click `Start_ANPR_WebServer.bat` or run:
+  ```bash
+  python server.py --host 0.0.0.0 --port 8000 --open
+  ```
+  Add `--password <secret>` when exposing publicly, or double-click `Start_ANPR_Public_Tunnel.bat` to publish a live HTTPS link via `cloudflared`.
+- **Build Standalone Windows Client Bundle (`.exe`)**:
+  ```bash
+  python build_client.py
+  ```
+See [`CLIENT_GUIDE.md`](CLIENT_GUIDE.md) for RTSP CCTV setup, remote hosting, and client delivery instructions.
+
+### CLI Usage (process the included demo video):
 ```bash
 python main.py --input Trafficnepalvideodemo_1440p.mp4
 ```
@@ -150,9 +166,18 @@ python main.py --input Trafficnepalvideodemo_1440p.mp4 -v
 
 ```
 ├── main.py                    # CLI entry point
+├── desktop_app.py             # Native desktop window launcher
+├── server.py                  # FastAPI live web & streaming server
+├── build_client.py            # PyInstaller client packager
+├── Start_ANPR_Desktop.bat     # Windows desktop launcher
+├── Start_ANPR_WebServer.bat   # Windows live web server launcher
+├── Start_ANPR_Public_Tunnel.bat # Public HTTPS tunnel launcher (cloudflared)
+├── CLIENT_GUIDE.md            # Client delivery & live hosting guide
 ├── config.py                  # All tunable parameters
 ├── requirements.txt           # Python dependencies
 ├── README.md                  # This file
+│
+├── web/                       # Web dashboard UI (HTML/CSS/JS)
 │
 ├── detectors/
 │   ├── vehicle_detector.py    # YOLOv8 vehicle detection
@@ -173,7 +198,9 @@ python main.py --input Trafficnepalvideodemo_1440p.mp4 -v
 ├── core/
 │   ├── pipeline.py            # Main processing pipeline (async orchestration)
 │   ├── ocr_process.py         # Plate-detection + OCR child process
-│   └── vehicle_record.py      # Vehicle state tracking + consensus voting
+│   ├── vehicle_record.py      # Vehicle state tracking + consensus voting
+│   ├── database.py            # SQLite plate history + CSV export
+│   └── session_manager.py     # Live video/webcam/RTSP session controller
 │
 ├── utils/
 │   └── video_io.py            # Video I/O helpers

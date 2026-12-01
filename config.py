@@ -4,14 +4,27 @@ All tunable parameters, paths, and constants in one place.
 """
 
 import os
+import sys
 
 # ─────────────────────────────────────────────
 # Paths
 # ─────────────────────────────────────────────
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODELS_DIR = os.path.join(BASE_DIR, "models")
+if getattr(sys, "frozen", False):
+    BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.executable)))
+    APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+    APP_DIR = BASE_DIR
 
-VEHICLE_MODEL_PATH = "yolov8n.pt"  # Auto-downloaded by Ultralytics
+MODELS_DIR = os.path.join(BASE_DIR, "models")
+DATA_DIR = os.path.join(APP_DIR, "data")
+DB_PATH = os.path.join(DATA_DIR, "anpr_logs.db")
+SNAPSHOTS_DIR = os.path.join(DATA_DIR, "snapshots")
+RECORDINGS_DIR = os.path.join(DATA_DIR, "recordings")
+UPLOADS_DIR = os.path.join(DATA_DIR, "uploads")
+
+_LOCAL_VEH_MODEL = os.path.join(BASE_DIR, "yolov8n.pt")
+VEHICLE_MODEL_PATH = _LOCAL_VEH_MODEL if os.path.exists(_LOCAL_VEH_MODEL) else "yolov8n.pt"
 PLATE_MODEL_PATH = os.path.join(MODELS_DIR, "license_plate_detector.pt")
 
 # ─────────────────────────────────────────────
@@ -35,7 +48,7 @@ OCR_CONFIDENCE_THRESHOLD = 0.25
 # plate-reads-per-second — not frame rate.
 OCR_LANGUAGES = ["ne", "en"]
 OCR_CHAR_WHITELIST = None  # Must stay None to allow Devanagari characters
-OCR_MIN_PLATE_LENGTH = 3   # Reject readings shorter than this
+OCR_MIN_PLATE_LENGTH = 4   # Reject readings shorter than 4 chars (eliminates 3-char noise like 'PHA', '3KA')
 OCR_MAX_PLATE_LENGTH = 15  # Reject readings longer than this
 OCR_MIN_CROP_HEIGHT = 16   # Skip OCR below this crop height (px) — smaller crops
                            # measured consistently <0.1 raw confidence (pure noise)
@@ -43,7 +56,12 @@ OCR_MIN_CROP_HEIGHT = 16   # Skip OCR below this crop height (px) — smaller cr
 # ─────────────────────────────────────────────
 # Plate Consensus
 # ─────────────────────────────────────────────
-PLATE_MIN_VOTES_TO_CONFIRM = 1  # OCR votes required before a reading is logged
+PLATE_MIN_VOTES_TO_CONFIRM = 2  # Votes required for partial/digits reads (full grammar confirms on 1)
+
+# Expand YOLO plate boxes by this fraction per side before cropping.
+# Measured on the 1440p demo: tight boxes clipped the leading zone
+# letters off otherwise-legible plates (e.g. बा.२ of बा.२ज ३४१८).
+PLATE_BBOX_PAD = 0.12
 
 # ─────────────────────────────────────────────
 # Performance / Frame Skipping
@@ -55,12 +73,22 @@ OCR_EVERY_N_FRAMES = 6     # Per-vehicle OCR cadence (offset by track_id)
 # (N-1 frames of Kalman-predicted output between real detector results).
 # Sized for a ~12Hz detector under a 40-60 FPS frame loop: up to ~7
 # frames can pass between detector results.
-DETECT_EVERY_N_FRAMES = 8
+DETECT_EVERY_N_FRAMES = 14
 
-# Cap the async detector thread's rate. Uncapped, it runs YOLO
-# back-to-back and starves the frame loop of CPU/GIL time; ~12 detector
-# updates/sec is plenty for smooth Kalman-interpolated tracking.
-DETECT_MAX_RATE_HZ = 12.0
+# Cap the async detector thread's rate. ~20 Hz keeps vehicle tracking smooth
+# at 60-120 FPS without starving the frame loop of CPU/GIL time.
+DETECT_MAX_RATE_HZ = 20.0
+
+# High-speed pipeline mode:
+#   "auto"    -> Stride 1x for <=1080p / live streams; automatic 2x temporal
+#                stride on >1080p high-FPS files (>45 FPS) for 60-120+ FPS
+#   "turbo"   -> Always use 2x temporal stride on video files (max FPS)
+#   "quality" -> Process every decoded frame (1x stride)
+PERF_MODE = "auto"
+
+# Cap browser MJPEG preview encoding rate so 60-120 FPS analytics never stall
+# behind redundant CPU JPEG compression.
+STREAM_MAX_FPS = 30.0
 
 # Hard per-frame budget on EasyOCR reads. OCR is by far the slowest stage
 # (~50-100ms/read with the Devanagari model); in dense traffic the per-vehicle
@@ -75,11 +103,11 @@ OCR_MAX_READS_PER_FRAME = 2
 OCR_ENGINE = "fast"
 
 # Downscale frames wider than this before they enter the pipeline.
-# 4K sources are processed (and rendered/written) at 1080p — detection
-# models resize to 640px internally anyway, and this makes every CPU-side
-# stage (copy, annotate, encode, preview) ~4x cheaper. Costs some OCR
-# accuracy on small/distant plates. Set to None to process at native res.
-PROCESS_MAX_WIDTH = 1920
+# 4K/1440p sources are processed at 720p — detection models resize to
+# 640px internally anyway, and this makes every CPU-side stage (copy,
+# annotate, encode, preview) much faster for 60-120 FPS throughput.
+# OCR still crops from the original full-res frame. Set to None for native.
+PROCESS_MAX_WIDTH = 1280
 
 # Run YOLO inference in FP16 on CUDA. Halves activation/weight memory and
 # is noticeably faster on VRAM-constrained cards (e.g. 4GB laptop GPUs)

@@ -84,6 +84,7 @@ class LogPanel:
         plate_text: str,
         confidence: float = 0.0,
         timestamp: str = None,
+        camera_id: str = config.CAMERA_ID,
     ) -> bool:
         """
         Add or update a log entry.
@@ -98,6 +99,7 @@ class LogPanel:
             plate_text: Recognized plate text.
             confidence: OCR confidence score.
             timestamp: Optional timestamp string.
+            camera_id: Source camera identifier.
 
         Returns:
             True if entry was added/updated.
@@ -107,6 +109,7 @@ class LogPanel:
             plate_text=plate_text,
             confidence=confidence,
             timestamp=timestamp,
+            camera_id=camera_id,
         )
 
         self._logged_ids[vehicle_id] = entry
@@ -119,6 +122,11 @@ class LogPanel:
             self.entries = self.entries[-self.max_entries:]
 
         return True
+
+    def clear(self):
+        """Clear all logged entries."""
+        self.entries.clear()
+        self._logged_ids.clear()
 
     def render(self, frame: np.ndarray, scale: float = 1.0) -> np.ndarray:
         """

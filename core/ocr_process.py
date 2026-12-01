@@ -114,6 +114,14 @@ def plate_ocr_process_main(in_q, out_q, log_level: int = logging.INFO):
         if item is None:
             break
 
+        if isinstance(item, tuple) and len(item) == 2 and item[0] == "__config__":
+            cfg = item[1] or {}
+            if "plate_conf" in cfg and cfg["plate_conf"] is not None:
+                plate_detector.confidence = float(cfg["plate_conf"])
+            if "ocr_conf" in cfg and cfg["ocr_conf"] is not None:
+                plate_reader.conf_threshold = float(cfg["ocr_conf"])
+            continue
+
         track_id, proc_crop, hires_crop, vehicle_bbox, other_bboxes = item
         stats.bump("jobs")
         job_no = stats.counts["jobs"]
@@ -123,16 +131,20 @@ def plate_ocr_process_main(in_q, out_q, log_level: int = logging.INFO):
                 stats.bump("roi_too_small")
                 continue
 
-            candidates = plate_detector.detect_in_roi(proc_crop, (0, 0, cw, ch))
+            # Detect plates on hires_crop when available so downscaled frame
+            # processing (720p for 60-120 FPS) never hides small plates from YOLO.
+            det_img = hires_crop if (hires_crop is not None and hires_crop.size > 0) else proc_crop
+            dh, dw = det_img.shape[:2]
+            candidates = plate_detector.detect_in_roi(det_img, (0, 0, dw, dh))
             if not candidates:
                 stats.bump("no_candidates")
                 logger.debug(
                     f"track {track_id}: no plate candidates in "
-                    f"{cw}x{ch} vehicle ROI"
+                    f"{dw}x{dh} vehicle ROI"
                 )
                 if diag and empty_roi_dumps[track_id] < empty_roi_cap:
                     empty_roi_dumps[track_id] += 1
-                    _dump(proc_crop, f"t{track_id}_j{job_no}_roi_nocand.png")
+                    _dump(det_img, f"t{track_id}_j{job_no}_roi_nocand.png")
                 continue
 
             logger.debug(
@@ -141,14 +153,19 @@ def plate_ocr_process_main(in_q, out_q, log_level: int = logging.INFO):
             )
 
             vx1, vy1 = vehicle_bbox[0], vehicle_bbox[1]
+            # Scale detected coordinates back to proc_frame space for annotation
+            inv_sx = cw / max(1, dw)
+            inv_sy = ch / max(1, dh)
 
             # Pick the best candidate that plausibly belongs to this
             # vehicle (candidates are already sorted by confidence).
             picked = None
             for c in candidates:
                 fb = (
-                    c.bbox[0] + vx1, c.bbox[1] + vy1,
-                    c.bbox[2] + vx1, c.bbox[3] + vy1,
+                    int(c.bbox[0] * inv_sx) + vx1,
+                    int(c.bbox[1] * inv_sy) + vy1,
+                    int(c.bbox[2] * inv_sx) + vx1,
+                    int(c.bbox[3] * inv_sy) + vy1,
                 )
                 cx, cy = (fb[0] + fb[2]) / 2, (fb[1] + fb[3]) / 2
                 if not _bbox_contains(vehicle_bbox, cx, cy) and any(
@@ -166,18 +183,7 @@ def plate_ocr_process_main(in_q, out_q, log_level: int = logging.INFO):
                 )
                 continue
             cand, plate_bbox = picked
-
-            # OCR from the hi-res crop when available — downscaled
-            # processing shouldn't cost plate readability.
             ocr_crop = cand.crop
-            if hires_crop is not None:
-                sx = hires_crop.shape[1] / max(1, cw)
-                sy = hires_crop.shape[0] / max(1, ch)
-                hx1, hy1 = int(cand.bbox[0] * sx), int(cand.bbox[1] * sy)
-                hx2, hy2 = int(cand.bbox[2] * sx), int(cand.bbox[3] * sy)
-                hi = hires_crop[hy1:hy2, hx1:hx2]
-                if hi.size > 0:
-                    ocr_crop = hi
 
             stats.bump("ocr_attempted")
             ocr_result = plate_reader.read(ocr_crop)
@@ -202,8 +208,12 @@ def plate_ocr_process_main(in_q, out_q, log_level: int = logging.INFO):
             if diag:
                 safe = "".join(ch for ch in plate_text if ch.isalnum())
                 _dump(ocr_crop, f"t{track_id}_j{job_no}_ok_{safe}_{confidence:.2f}.png")
+            ok_jpg, jpg_buf = cv2.imencode(
+                ".jpg", ocr_crop, [cv2.IMWRITE_JPEG_QUALITY, 85]
+            )
+            crop_jpeg = jpg_buf.tobytes() if ok_jpg else None
             out_q.put(
-                ("plate", (track_id, plate_text, confidence, plate_bbox, vehicle_bbox))
+                ("plate", (track_id, plate_text, confidence, plate_bbox, vehicle_bbox, crop_jpeg))
             )
         except Exception as e:
             # Never silent: a broken stage inside this process is

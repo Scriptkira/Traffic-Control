@@ -28,6 +28,25 @@ class PlateDetection:
     crop: np.ndarray     # Cropped plate image for OCR
 
 
+def _pad_bbox(x1: int, y1: int, x2: int, y2: int,
+              frame_w: int, frame_h: int) -> tuple:
+    """
+    Expand a plate bbox by PLATE_BBOX_PAD per side, clamped to the
+    frame. YOLO's tight boxes clip the leading zone letters off real
+    plates; OCR's ink-tightening re-trims any extra margin, so padding
+    costs nothing on well-boxed plates.
+    """
+    pad = getattr(config, "PLATE_BBOX_PAD", 0.0)
+    if pad <= 0:
+        return x1, y1, x2, y2
+    dx = int((x2 - x1) * pad)
+    dy = int((y2 - y1) * pad)
+    return (
+        max(0, x1 - dx), max(0, y1 - dy),
+        min(frame_w, x2 + dx), min(frame_h, y2 + dy),
+    )
+
+
 class PlateDetector:
     """
     Detects license plates within a vehicle's bounding box region.
@@ -62,6 +81,13 @@ class PlateDetector:
                 self.device = resolve_device("PlateDetector")
                 self.model.to(self.device)
                 self.half = self.device == "cuda" and getattr(config, "USE_FP16_ON_GPU", False)
+                self.model(
+                    np.zeros((128, 256, 3), dtype=np.uint8),
+                    conf=self.confidence,
+                    device=self.device,
+                    quantize=16 if self.half else None,
+                    verbose=False,
+                )
                 self.use_yolo = True
                 logger.info(f"Plate detection YOLO model loaded: {model_path}")
             except Exception as e:
@@ -178,10 +204,10 @@ class PlateDetector:
                 for k in range(len(res.boxes)):
                     b = res.boxes.xyxy[k].cpu().numpy().astype(int)
                     conf = float(res.boxes.conf[k].cpu().numpy())
-                    px1 = b[0] + ox
-                    py1 = b[1] + oy
-                    px2 = b[2] + ox
-                    py2 = b[3] + oy
+                    px1, py1, px2, py2 = _pad_bbox(
+                        b[0] + ox, b[1] + oy, b[2] + ox, b[3] + oy,
+                        w, h,
+                    )
                     plate_crop = frame[py1:py2, px1:px2]
                     if plate_crop.size > 0:
                         results[bbox_idx].append(PlateDetection(
@@ -223,15 +249,17 @@ class PlateDetector:
                 return []
 
             boxes = result.boxes
+            fh, fw = frame.shape[:2]
             for i in range(len(boxes)):
                 bbox = boxes.xyxy[i].cpu().numpy().astype(int)
                 conf = float(boxes.conf[i].cpu().numpy())
 
-                # Convert crop-relative coords to frame coords
-                px1 = bbox[0] + offset_x
-                py1 = bbox[1] + offset_y
-                px2 = bbox[2] + offset_x
-                py2 = bbox[3] + offset_y
+                # Convert crop-relative coords to frame coords, padded
+                px1, py1, px2, py2 = _pad_bbox(
+                    bbox[0] + offset_x, bbox[1] + offset_y,
+                    bbox[2] + offset_x, bbox[3] + offset_y,
+                    fw, fh,
+                )
 
                 plate_crop = frame[py1:py2, px1:px2]
 

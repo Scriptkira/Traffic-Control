@@ -6,11 +6,13 @@ progress reporting, and automatic codec/FPS configuration.
 """
 
 import logging
+import os
 import queue
 import threading
 from typing import Optional, Tuple
 
 import cv2
+import numpy as np
 
 import config
 
@@ -29,45 +31,66 @@ class VideoCapture:
         Initialize video capture.
 
         Args:
-            source: File path (str) or webcam index (int).
+            source: File path, RTSP/HTTP stream URL (str), or webcam index (int).
         """
         self.source = source
+        src_str = str(source).lower() if isinstance(source, str) else ""
+        self._is_stream = isinstance(source, int) or src_str.startswith(
+            ("rtsp://", "rtsps://", "http://", "https://")
+        )
 
-        if isinstance(source, str):
-            logger.info(f"Opening video file: {source}")
-        else:
+        if isinstance(source, int):
             logger.info(f"Opening webcam: {source}")
+        elif self._is_stream:
+            logger.info(f"Opening live stream: {source}")
+        else:
+            logger.info(f"Opening video file: {source}")
 
-        # Request hardware-accelerated decode (GPU/D3D11 on Windows) —
-        # 4K H.264/HEVC decode on CPU costs 15-30ms per frame otherwise.
-        # Falls back to plain software decode if unsupported.
-        try:
-            self.cap = cv2.VideoCapture(
-                source,
-                cv2.CAP_ANY,
-                [cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_ANY],
-            )
+        # Request NVDEC CUDA / multithreaded FFmpeg decode for files & RTSP;
+        # avoids OpenCV's generic VIDEO_ACCELERATION_ANY path which caps
+        # 1440p decoding at ~37 FPS on Windows (~72 FPS with ffmpeg cuda).
+        if isinstance(source, int):
+            self.cap = cv2.VideoCapture(source, cv2.CAP_DSHOW)
             if not self.cap.isOpened():
-                raise IOError("HW-accelerated open failed")
-            logger.info("Video decode: hardware acceleration requested.")
-        except Exception:
-            self.cap = cv2.VideoCapture(source)
+                self.cap = cv2.VideoCapture(source)
+        else:
+            os.environ.setdefault(
+                "OPENCV_FFMPEG_CAPTURE_OPTIONS", "hwaccel;cuda|threads;auto"
+            )
+            self.cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
+            if not self.cap.isOpened():
+                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "threads;auto"
+                self.cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
+                if not self.cap.isOpened():
+                    self.cap = cv2.VideoCapture(source)
 
         if not self.cap.isOpened():
             raise IOError(
                 f"Cannot open video source: {source}. "
-                "Check the file path or webcam index."
+                "Check the file path, stream URL, or webcam index."
             )
+
+        if self._is_stream:
+            try:
+                self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            except Exception:
+                pass
 
         self._width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         self._height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         self._fps = self.cap.get(cv2.CAP_PROP_FPS) or config.DEFAULT_FPS
+        if self._fps <= 0 or self._fps > 240:
+            self._fps = config.DEFAULT_FPS
         self._total_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
         logger.info(
             f"Video properties: {self._width}x{self._height} @ "
             f"{self._fps:.1f} FPS, {self._total_frames} total frames"
         )
+
+    @property
+    def is_live(self) -> bool:
+        return self._is_stream
 
     @property
     def width(self) -> int:
@@ -95,6 +118,12 @@ class VideoCapture:
             return False, None
         return self.cap.read()
 
+    def grab(self) -> bool:
+        """Advance capture by one frame without decoding RGB pixels."""
+        if self.cap is None:
+            return False
+        return bool(self.cap.grab())
+
     def release(self):
         """Release the video capture resource."""
         if self.cap is not None:
@@ -114,13 +143,11 @@ class VideoCapture:
 
 class FramePrefetcher:
     """
-    Reads (and optionally downscales) frames on a background thread so
-    decode never blocks the processing loop.
+    Single-worker background video decoder + pre-allocated ring-buffer resizer.
 
-    read() returns (ret, proc_frame, hires_frame):
-      - proc_frame: frame at processing resolution
-      - hires_frame: the original full-res frame when downscaling is
-        active (for OCR-quality crops), else None
+    Reuses pre-allocated uint8 proc buffers to avoid per-frame VirtualAlloc
+    page faults, and supports `frame_stride > 1` (demuxer grab skipping) to
+    sustain 60-120+ FPS timeline throughput on 1440p/4K high-FPS video files.
     """
 
     def __init__(
@@ -128,62 +155,77 @@ class FramePrefetcher:
         capture: "VideoCapture",
         proc_size: Optional[Tuple[int, int]] = None,
         keep_hires: bool = False,
-        depth: int = 4,
+        depth: int = 6,
+        frame_stride: int = 1,
     ):
         self.capture = capture
         self.proc_size = proc_size
         self.keep_hires = keep_hires
-        # Two-stage pipeline: decode and resize each get their own
-        # thread, so per-frame cost is max(decode, resize) instead of
-        # their sum. Modest depths: each hires slot can be ~25MB.
-        self._raw_queue: queue.Queue = queue.Queue(maxsize=depth)
+        self.frame_stride = max(1, int(frame_stride))
         self._queue: queue.Queue = queue.Queue(maxsize=depth)
         self._stopped = False
-        self._decode_thread = threading.Thread(target=self._decode_worker, daemon=True)
-        self._resize_thread = threading.Thread(target=self._resize_worker, daemon=True)
-        self._decode_thread.start()
-        self._resize_thread.start()
 
-    def _decode_worker(self):
+        self._ring = None
+        self._ring_idx = 0
+        if self.proc_size is not None:
+            pw, ph = self.proc_size
+            pool_n = max(12, depth + 6)
+            self._ring = [np.empty((ph, pw, 3), dtype=np.uint8) for _ in range(pool_n)]
+
+        self._worker_thread = threading.Thread(
+            target=self._decode_resize_worker, daemon=True
+        )
+        self._worker_thread.start()
+
+    def _decode_resize_worker(self):
+        stride = self.frame_stride
+        has_proc = self.proc_size is not None
+        pw, ph = self.proc_size if has_proc else (0, 0)
+        cap_read = self.capture.read
+        cap_grab = self.capture.grab
+
         while not self._stopped:
-            ret, frame = self.capture.read()
-            self._raw_queue.put((ret, frame))
+            ret, frame = cap_read()
             if not ret:
+                self._queue.put((False, None, None, 0))
                 break
 
-    def _resize_worker(self):
-        while not self._stopped:
-            ret, frame = self._raw_queue.get()
-            if not ret:
-                self._queue.put((False, None, None))
-                break
+            step = 1
+            for _ in range(stride - 1):
+                if self._stopped or not cap_grab():
+                    break
+                step += 1
 
-            hires = None
-            proc = frame
-            if self.proc_size is not None:
-                if self.keep_hires:
-                    hires = frame
-                proc = cv2.resize(
-                    frame, self.proc_size, interpolation=cv2.INTER_LINEAR
-                )
-            self._queue.put((True, proc, hires))
+            hires = frame if (has_proc and self.keep_hires) else None
+            if has_proc:
+                dst = self._ring[self._ring_idx]
+                self._ring_idx = (self._ring_idx + 1) % len(self._ring)
+                interp = cv2.INTER_AREA if frame.shape[1] > pw else cv2.INTER_LINEAR
+                cv2.resize(frame, (pw, ph), dst=dst, interpolation=interp)
+                proc = dst
+            else:
+                proc = frame
+
+            self._queue.put((True, proc, hires, step))
 
     def read(self):
-        """Blocking read of the next prefetched frame."""
+        """Blocking read returning (ret, proc_frame, hires_frame)."""
+        ret, proc, hires, _ = self._queue.get()
+        return ret, proc, hires
+
+    def read_stepped(self):
+        """Blocking read returning (ret, proc_frame, hires_frame, frames_stepped)."""
         return self._queue.get()
 
     def stop(self):
-        """Stop the reader threads (call before releasing the capture)."""
+        """Stop the worker thread cleanly (call before releasing the capture)."""
         self._stopped = True
-        while self._decode_thread.is_alive() or self._resize_thread.is_alive():
-            # Drain so blocked put() calls can complete and workers exit.
-            for q in (self._raw_queue, self._queue):
-                try:
-                    q.get_nowait()
-                except queue.Empty:
-                    pass
-            self._decode_thread.join(timeout=0.05)
-            self._resize_thread.join(timeout=0.05)
+        while self._worker_thread.is_alive():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                pass
+            self._worker_thread.join(timeout=0.05)
 
 
 class VideoWriter:

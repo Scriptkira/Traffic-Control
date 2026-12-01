@@ -39,17 +39,17 @@ class FrameAnnotator:
         r = int(14 * scale)  # length of corner lines
 
         # Top left
-        cv2.line(img, (x1, y1), (x1 + r, y1), color, thickness, cv2.LINE_AA)
-        cv2.line(img, (x1, y1), (x1, y1 + r), color, thickness, cv2.LINE_AA)
+        cv2.line(img, (x1, y1), (x1 + r, y1), color, thickness, cv2.LINE_8)
+        cv2.line(img, (x1, y1), (x1, y1 + r), color, thickness, cv2.LINE_8)
         # Top right
-        cv2.line(img, (x2, y1), (x2 - r, y1), color, thickness, cv2.LINE_AA)
-        cv2.line(img, (x2, y1), (x2, y1 + r), color, thickness, cv2.LINE_AA)
+        cv2.line(img, (x2, y1), (x2 - r, y1), color, thickness, cv2.LINE_8)
+        cv2.line(img, (x2, y1), (x2, y1 + r), color, thickness, cv2.LINE_8)
         # Bottom left
-        cv2.line(img, (x1, y2), (x1 + r, y2), color, thickness, cv2.LINE_AA)
-        cv2.line(img, (x1, y2), (x1, y2 - r), color, thickness, cv2.LINE_AA)
+        cv2.line(img, (x1, y2), (x1 + r, y2), color, thickness, cv2.LINE_8)
+        cv2.line(img, (x1, y2), (x1, y2 - r), color, thickness, cv2.LINE_8)
         # Bottom right
-        cv2.line(img, (x2, y2), (x2 - r, y2), color, thickness, cv2.LINE_AA)
-        cv2.line(img, (x2, y2), (x2, y2 - r), color, thickness, cv2.LINE_AA)
+        cv2.line(img, (x2, y2), (x2 - r, y2), color, thickness, cv2.LINE_8)
+        cv2.line(img, (x2, y2), (x2, y2 - r), color, thickness, cv2.LINE_8)
 
     def draw_vehicle_box(
         self,
@@ -72,28 +72,16 @@ class FrameAnnotator:
             """
         x1, y1, x2, y2 = [int(v) for v in bbox]
 
-        # 1. Subtle semi-transparent fill — blend only inside the box ROI.
-        # (A full-frame copy + addWeighted per vehicle made this the
-        # pipeline's hottest function in dense traffic: ~38ms/frame.)
-        fh, fw = frame.shape[:2]
-        rx1, ry1 = max(0, x1), max(0, y1)
-        rx2, ry2 = min(fw, x2), min(fh, y2)
-        if rx2 > rx1 and ry2 > ry1:
-            roi = frame[ry1:ry2, rx1:rx2]
-            tint = np.empty_like(roi)
-            tint[:] = self.vehicle_color
-            cv2.addWeighted(tint, 0.06, roi, 0.94, 0, dst=roi)
-
-        # 2. Draw thin bounding box border
+        # 1. Draw thin bounding box border (skip slow per-ROI alpha blend for 60-120 FPS)
         border_thickness = max(1, int(1 * scale))
-        cv2.rectangle(frame, (x1, y1), (x2, y2), self.vehicle_color, border_thickness, cv2.LINE_AA)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), self.vehicle_color, border_thickness)
 
         # 3. Draw high-tech HUD corner brackets
         bracket_thickness = max(2, int(2 * scale))
         self._draw_hud_corners(frame, (x1, y1), (x2, y2), self.vehicle_color, bracket_thickness, scale)
 
         # 4. Draw ID label block
-        label = f"SYS-TRK: {track_id:02d}"
+        label = f"ID #{track_id:02d}"
         font_scale = config.FONT_SCALE_ID * scale
         text_thickness = max(1, int(config.FONT_THICKNESS * scale))
 
@@ -118,7 +106,7 @@ class FrameAnnotator:
             font_scale,
             (0, 0, 0),
             text_thickness,
-            cv2.LINE_AA,
+            cv2.LINE_8,
         )
 
         return frame
@@ -144,7 +132,7 @@ class FrameAnnotator:
 
         # Draw a clean neon green box border
         thickness = max(2, int(2 * scale))
-        cv2.rectangle(frame, (x1, y1), (x2, y2), self.plate_color, thickness, cv2.LINE_AA)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), self.plate_color, thickness, cv2.LINE_8)
 
         return frame
 
@@ -212,7 +200,7 @@ class FrameAnnotator:
             (text_x + text_w + pad_x, text_y + pad_y + baseline),
             self.plate_color,
             border_thickness,
-            cv2.LINE_AA,
+            cv2.LINE_8,
         )
 
         # 3. Draw text in glowing neon green
@@ -224,7 +212,7 @@ class FrameAnnotator:
             font_scale,
             self.plate_text_fg,
             thickness,
-            cv2.LINE_AA,
+            cv2.LINE_8,
         )
 
         return frame
@@ -255,7 +243,7 @@ class FrameAnnotator:
         thickness = max(2, int(2 * scale))
 
         # Draw main tripwire line
-        cv2.line(frame, (0, y_pos), (w, y_pos), color, thickness, cv2.LINE_AA)
+        cv2.line(frame, (0, y_pos), (w, y_pos), color, thickness, cv2.LINE_8)
 
         # Semi-transparent glow strip — blend only the band of rows the
         # glow touches instead of copying the whole frame.
@@ -265,7 +253,7 @@ class FrameAnnotator:
         if by2 > by1:
             band = frame[by1:by2]
             glow = band.copy()
-            cv2.line(glow, (0, y_pos - by1), (w, y_pos - by1), color, glow_t, cv2.LINE_AA)
+            cv2.line(glow, (0, y_pos - by1), (w, y_pos - by1), color, glow_t, cv2.LINE_8)
             cv2.addWeighted(glow, 0.15, band, 0.85, 0, dst=band)
 
         # Text label
@@ -281,7 +269,7 @@ class FrameAnnotator:
             font_scale,
             color,
             text_thickness,
-            cv2.LINE_AA,
+            cv2.LINE_8,
         )
 
         return frame

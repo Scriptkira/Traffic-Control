@@ -85,6 +85,12 @@ def parse_args():
     )
 
     parser.add_argument(
+        "--no-ocr",
+        action="store_true",
+        help="Skip license plate recognition (faster).",
+    )
+
+    parser.add_argument(
         "--verbose", "-v",
         action="store_true",
         help="Enable debug-level logging.",
@@ -152,7 +158,7 @@ def main():
         sys.exit(1)
 
     # ── Initialize pipeline ──
-    pipeline = ANPRPipeline()
+    pipeline = ANPRPipeline(no_ocr=args.no_ocr)
 
     # ── Determine processing resolution ──
     # Frames wider than PROCESS_MAX_WIDTH are downscaled before entering

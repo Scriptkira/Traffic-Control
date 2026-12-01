@@ -7,6 +7,7 @@ text post-processing.
 """
 
 import logging
+import os
 from typing import Optional, Tuple
 
 import cv2
@@ -50,16 +51,21 @@ class PlateReader:
         use_gpu = gpu and resolve_device("PlateReader (EasyOCR)") == "cuda"
 
         logger.info(f"Initializing EasyOCR (languages={langs}, gpu={use_gpu})...")
+        easyocr_dir = os.path.join(config.MODELS_DIR, "easyocr")
+        reader_kwargs = {"verbose": False}
+        if os.path.isdir(easyocr_dir):
+            reader_kwargs["model_storage_directory"] = easyocr_dir
+            reader_kwargs["download_enabled"] = False
         try:
             self.reader = easyocr.Reader(
                 langs,
                 gpu=use_gpu,
-                verbose=False,
+                **reader_kwargs,
             )
             logger.info("EasyOCR initialized successfully.")
         except Exception as e:
             logger.warning(f"EasyOCR GPU init failed, trying CPU: {e}")
-            self.reader = easyocr.Reader(langs, gpu=False, verbose=False)
+            self.reader = easyocr.Reader(langs, gpu=False, **reader_kwargs)
 
         self.min_length = config.OCR_MIN_PLATE_LENGTH
         self.max_length = config.OCR_MAX_PLATE_LENGTH
