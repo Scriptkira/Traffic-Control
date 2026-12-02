@@ -738,5 +738,46 @@
     if (e.target === $("lightbox")) $("lightbox").classList.add("hidden");
   });
 
+  async function refreshMLStatus() {
+    try {
+      const m = await api("/api/ml/status");
+      const badge = $("ml-badge");
+      const txt = $("ml-stats-text");
+      if (!badge || !txt) return;
+      const metrics = m.metrics || {};
+      if (m.model_ready && metrics.val_f1 !== undefined) {
+        badge.textContent = `F1 ${(metrics.val_f1 * 100).toFixed(1)}%`;
+        badge.style.color = "#22c55e";
+      } else {
+        badge.textContent = m.model_ready ? "Trained" : "Untrained";
+      }
+      txt.textContent =
+        `CPU: ${m.cpu_cores}T (${m.cpu_percent}%) • GPU: ${m.gpu_vram_mb}/${m.gpu_vram_total_mb}MB • ` +
+        `Samples: ${m.live_samples} • YOLO Crops: ${m.yolo_pseudo_labels}`;
+    } catch (_) {}
+  }
+
+  if ($("btn-ml-train")) {
+    $("btn-ml-train").addEventListener("click", async () => {
+      const btn = $("btn-ml-train");
+      btn.disabled = true;
+      btn.textContent = "Training on GPU/CPU...";
+      try {
+        const res = await api("/api/ml/train?finetune_yolo=false", { method: "POST" });
+        const r = res.report || {};
+        $("ml-badge").textContent = `F1 ${((r.val_f1 || 0) * 100).toFixed(1)}%`;
+        $("ml-badge").style.color = "#22c55e";
+        await refreshMLStatus();
+      } catch (err) {
+        showError(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Train ML Optimizer (CPU+GPU)";
+      }
+    });
+  }
+
+  refreshMLStatus();
+  setInterval(refreshMLStatus, 5000);
   checkAuthAndBoot();
 })();

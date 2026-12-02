@@ -21,6 +21,7 @@ import numpy as np
 import torch
 
 import config
+from core.ml_engine import configure_full_hardware
 from core.ocr_process import plate_ocr_process_main
 from core.vehicle_record import VehicleRecord
 from detectors.vehicle_detector import VehicleDetector
@@ -63,13 +64,14 @@ class ANPRPipeline:
         self.include_log_panel = include_log_panel
         self.on_plate_event = on_plate_event
         self.camera_id = config.CAMERA_ID
-        if torch.cuda.is_available():
-            # Autotune cuDNN kernels for the fixed input sizes used here —
-            # worthwhile since detector input shapes repeat every frame.
-            torch.backends.cudnn.benchmark = True
-            logger.info(f"GPU ACCELERATION: ENABLED — {torch.cuda.get_device_name(0)}")
+        hw = configure_full_hardware()
+        if hw["gpu_available"]:
+            logger.info(
+                f"HARDWARE MAXIMIZED: {hw['cpu_cores']} CPU Threads + "
+                f"GPU {hw['gpu_name']} (cuDNN benchmark + TF32)"
+            )
         else:
-            logger.warning("GPU ACCELERATION: DISABLED — running on CPU (expect slow inference)")
+            logger.warning(f"CPU Mode ({hw['cpu_cores']} threads) — CUDA unavailable")
         logger.info("=" * 60)
 
         # Detection
@@ -93,7 +95,7 @@ class ANPRPipeline:
         # dropped and the vehicle retries on its next cadence slot.
         # Results come back on _ocr_out and are applied each frame by
         # _apply_ocr_results().
-        self._ocr_in: mp.Queue = mp.Queue(maxsize=16)
+        self._ocr_in: mp.Queue = mp.Queue(maxsize=20)
         self._ocr_out: mp.Queue = mp.Queue()
         self._shared_plate_conf = mp.Value("d", float(config.PLATE_CONFIDENCE))
         self._shared_ocr_conf = mp.Value("d", float(config.OCR_CONFIDENCE_THRESHOLD))
@@ -274,8 +276,8 @@ class ANPRPipeline:
             if (
                 not self.no_ocr
                 and not confirmed
-                and bw >= 46
-                and bh >= 38
+                and bw >= 36
+                and bh >= 28
                 and (grew or (self.frame_count - record.ocr_last_frame) >= cooldown)
             ):
                 # Tier 0: brand-new foreground vehicle (never tried yet)

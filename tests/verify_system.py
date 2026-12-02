@@ -56,13 +56,14 @@ def test_plate_grammar_and_signboards():
     for noise in ("SANANGANGA997", "2SINAMANGAL", "SAMA99", "NAGARPALIKA"):
         assert dummy._score_lines([(noise, 0.90)]) is None, f"failed to filter noise: {noise}"
 
-    # Full read should upgrade earlier partial consensus
+    # Full, 3-digit half-plate, and consensus upgrade checks
     rec = VehicleRecord(track_id=1)
+    assert rec.update_plate("399", 0.45) is True
     assert rec.update_plate("4099", 0.50) is True
     assert rec.update_plate("BA1HA4099", 0.65) is True
     assert rec.best_plate_text == "BA1HA4099"
     assert rec.plate_quality == "full"
-    print("[PASS] Plate grammar, Devanagari transliteration, signboard filter, consensus")
+    print("[PASS] Plate grammar, Devanagari transliteration, signboard filter, half/full consensus")
 
 
 def test_security_and_mongodb():
@@ -142,8 +143,11 @@ def test_fastapi_and_pipeline():
 
         with urllib.request.urlopen(f"{base}/", timeout=5) as r:
             assert r.status == 200
-        with urllib.request.urlopen(f"{base}/static/app.js?v=6", timeout=5) as r:
+        with urllib.request.urlopen(f"{base}/static/app.js?v=7", timeout=5) as r:
             assert r.status == 200
+
+        _, ml_st = _http_json(f"{base}/api/ml/status")
+        assert ml_st["cpu_cores"] >= 1 and "gpu_available" in ml_st
 
         _, sec = _http_json(f"{base}/api/security/status")
         assert sec["integrity"]["verified"] is True

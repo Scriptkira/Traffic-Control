@@ -119,12 +119,17 @@ class VehicleRecord:
         if plate_bbox:
             self.plate_bbox = plate_bbox
 
-        # Full grammar-valid plates and confident 4-digit registration reads
-        # confirm immediately on 1 vote; noisy partial scraps require
-        # PLATE_MIN_VOTES_TO_CONFIRM votes before cluttering the log.
+        # Full, digits, and partial reads with digits confirm cleanly per
+        # PLATE_MIN_VOTES_TO_CONFIRM and upgrade automatically as sharper reads arrive.
         new_q = classify_plate_read(cleaned_consensus)
+        has_digits = any(ch.isdigit() for ch in cleaned_consensus)
         min_votes = (
-            1 if (new_q == "full" or (new_q == "digits" and confidence >= 0.35))
+            1
+            if (
+                new_q == "full"
+                or (new_q == "digits" and confidence >= 0.25)
+                or (has_digits and getattr(config, "PLATE_MIN_VOTES_TO_CONFIRM", 2) <= 1)
+            )
             else getattr(config, "PLATE_MIN_VOTES_TO_CONFIRM", 2)
         )
         if len(self.plate_history) < min_votes:
@@ -146,10 +151,11 @@ class VehicleRecord:
             self.pending_consensus = None
             return False
 
-        # Allow a newly stabilized "full" grammar plate to immediately
-        # upgrade a previously logged "partial" or "digits" read.
+        # Allow a newly stabilized stronger tier (partial -> digits -> full)
+        # to upgrade a previously logged read immediately.
         prev_q = classify_plate_read(self.best_plate_text or "")
-        if new_q == "full" and prev_q != "full":
+        tier = {"partial": 0, "digits": 1, "full": 2}
+        if tier.get(new_q, 0) > tier.get(prev_q, 0):
             self.best_plate_text = cleaned_consensus
             self.pending_consensus = None
             return True

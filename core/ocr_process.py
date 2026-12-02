@@ -83,8 +83,17 @@ def plate_ocr_process_main(
     import cv2
 
     import config
+    from core.ml_engine import (
+        MLCalibrator,
+        MLSampleRecorder,
+        configure_full_hardware,
+        extract_crop_features,
+    )
     from detectors.plate_detector import PlateDetector
 
+    configure_full_hardware()
+    ml_recorder = MLSampleRecorder()
+    ml_calibrator = MLCalibrator()
     plate_detector = PlateDetector()
 
     # "fast" = recognition-only EasyOCR + plate-grammar snapping
@@ -237,12 +246,19 @@ def plate_ocr_process_main(
                 ocr_crop = cand.crop
 
                 stats.bump("ocr_attempted")
+                feats = extract_crop_features(ocr_crop, det_conf=cand.confidence)
+                if job_no % 50 == 0:
+                    ml_calibrator.reload_if_updated()
+                ml_prob = ml_calibrator.score(feats)
+
                 try:
                     ocr_result = plate_reader.read(ocr_crop, det_conf=cand.confidence)
                 except TypeError:
                     ocr_result = plate_reader.read(ocr_crop)
                 if ocr_result is None:
                     stats.bump("ocr_rejected")
+                    if job_no % 3 == 0:
+                        ml_recorder.record_ocr_sample(feats, label=0, quality="rej", plate_text="")
                     logger.debug(
                         f"track {track_id}: OCR rejected "
                         f"{ocr_crop.shape[1]}x{ocr_crop.shape[0]} plate crop "
@@ -254,6 +270,15 @@ def plate_ocr_process_main(
                     continue
 
                 plate_text, confidence = ocr_result
+                if ml_prob is not None:
+                    confidence = round(min(1.0, 0.72 * confidence + 0.28 * ml_prob), 4)
+
+                from ocr.fast_plate_ocr import classify_plate_read
+                q_label = classify_plate_read(plate_text)
+                ml_recorder.record_ocr_sample(feats, label=1, quality=q_label, plate_text=plate_text)
+                if q_label == "full":
+                    ml_recorder.record_yolo_pseudo_label(det_img, cand.bbox, plate_text)
+
                 stats.bump("accepted")
                 logger.debug(
                     f"track {track_id}: OCR accepted '{plate_text}' "

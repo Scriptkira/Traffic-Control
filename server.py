@@ -529,6 +529,34 @@ async def delete_watchlist(item_id: int, request: Request):
     return {"ok": True}
 
 
+# ── ML Self-Learning & Hardware Telemetry ───────────────────────────
+
+@app.get("/api/ml/status")
+async def ml_status():
+    from core.ml_engine import get_ml_status
+    return get_ml_status()
+
+
+@app.post("/api/ml/train")
+async def ml_train(
+    request: Request,
+    finetune_yolo: bool = Query(False, description="Also fine-tune YOLO plate detector if pseudo-labels >= 15"),
+):
+    from core.ml_engine import train_ml_optimizer
+    mgr = get_manager()
+    try:
+        report = await asyncio.to_thread(train_ml_optimizer, finetune_yolo=finetune_yolo)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    ip = request.client.host if request.client else "local"
+    mgr.db.log_audit(
+        ip,
+        "ML_TRAIN",
+        f"samples={report['total_samples']} acc={report['val_accuracy']:.3f} f1={report['val_f1']:.3f}",
+    )
+    return {"ok": True, "report": report}
+
+
 # ── CLI Entrypoint ──────────────────────────────────────────────────
 
 def _detect_lan_ip() -> str:

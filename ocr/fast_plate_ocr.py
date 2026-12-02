@@ -213,7 +213,9 @@ class FastPlateReader:
         )
         easyocr_dir = os.path.join(config.MODELS_DIR, "easyocr")
         reader_kwargs = {"verbose": False}
-        if os.path.isdir(easyocr_dir):
+        if os.path.isdir(easyocr_dir) and any(
+            n.endswith(".pth") for n in os.listdir(easyocr_dir)
+        ):
             reader_kwargs["model_storage_directory"] = easyocr_dir
             reader_kwargs["download_enabled"] = False
         try:
@@ -423,11 +425,11 @@ class FastPlateReader:
             text, confidence, format_valid = scored
             if format_valid:
                 return text, confidence
-            if (
-                len(text) >= self.min_length
-                and confidence >= self.conf_threshold
-                and any(ch.isdigit() for ch in text)
-            ):
+            digit_count = sum(1 for ch in text if ch.isdigit())
+            min_len_ok = (len(text) >= 4 and digit_count >= 1) or (
+                len(text) == 3 and digit_count >= 2
+            )
+            if min_len_ok and confidence >= self.conf_threshold:
                 # Partial reads (digits-only tails, garbled letter
                 # zones, provincial-format bodies PLATE_RE can't model)
                 # stay valid consensus input: the right-aligned char

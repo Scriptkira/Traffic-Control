@@ -94,6 +94,8 @@ def main():
         "--hidden-import",
         "core.vehicle_record",
         "--hidden-import",
+        "core.ml_engine",
+        "--hidden-import",
         "easyocr",
         "--hidden-import",
         "ultralytics",

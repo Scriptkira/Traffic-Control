@@ -31,7 +31,7 @@ PLATE_MODEL_PATH = os.path.join(MODELS_DIR, "license_plate_detector.pt")
 # Detection Thresholds
 # ─────────────────────────────────────────────
 VEHICLE_CONFIDENCE = 0.25
-PLATE_CONFIDENCE = 0.25  # Balanced threshold: catches 22px+ real plates without flooding OCR with headlight glare
+PLATE_CONFIDENCE = 0.22  # Balanced threshold: catches fainter partial/half & 22px+ real plates
 
 # COCO class IDs for vehicles
 # 2=car, 3=motorcycle, 5=bus, 7=truck
@@ -40,21 +40,20 @@ VEHICLE_CLASSES = [2, 3, 5, 7]
 # ─────────────────────────────────────────────
 # OCR Settings
 # ─────────────────────────────────────────────
-OCR_CONFIDENCE_THRESHOLD = 0.25
+OCR_CONFIDENCE_THRESHOLD = 0.20
 # Nepali Devanagari + English. The "ne" recognizer roughly doubles
 # per-read latency, but OCR runs on a background thread, so this costs
 # plate-reads-per-second — not frame rate.
 OCR_LANGUAGES = ["ne", "en"]
 OCR_CHAR_WHITELIST = None  # Must stay None to allow Devanagari characters
-OCR_MIN_PLATE_LENGTH = 4   # Reject readings shorter than 4 chars (eliminates 3-char noise like 'PHA', '3KA')
+OCR_MIN_PLATE_LENGTH = 3   # Allow 3-char numeric half-plates (e.g. '399'); 3-letter words still filtered
 OCR_MAX_PLATE_LENGTH = 11  # Valid Nepali zonal/provincial plates are at most 11 chars (blocks multi-line bleed)
-OCR_MIN_CROP_HEIGHT = 16   # Skip OCR below this crop height (px) — smaller crops
-                           # measured consistently <0.1 raw confidence (pure noise)
+OCR_MIN_CROP_HEIGHT = 12   # Allow smaller distant partial/half plate crops (upscaled 6x)
 
 # ─────────────────────────────────────────────
 # Plate Consensus
 # ─────────────────────────────────────────────
-PLATE_MIN_VOTES_TO_CONFIRM = 2  # Votes required for partial/digits reads (full grammar confirms on 1)
+PLATE_MIN_VOTES_TO_CONFIRM = 1  # Log partial/half/digits/full immediately on 1 read, upgrade on sharper frames
 
 # Expand YOLO plate boxes by this fraction per side before cropping.
 # Measured on the 1440p demo: tight boxes clipped the leading zone
@@ -93,7 +92,7 @@ STREAM_MAX_FPS = 30.0
 # cadence alone still fires many reads per frame. The track_id offset in the
 # cadence spreads vehicles across frames, so every vehicle still gets read —
 # just never more than this many in any single frame.
-OCR_MAX_READS_PER_FRAME = 3
+OCR_MAX_READS_PER_FRAME = 5
 OCR_WORKERS = 1            # Single GPU OCR worker avoids CUDA/VRAM contention and keeps 60-120 FPS main loop smooth
 
 # OCR engine: "fast" = recognition-only EasyOCR (CRAFT detection

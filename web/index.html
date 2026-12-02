@@ -149,17 +149,17 @@
           <div class="slider-group">
             <div class="slider-header">
               <span>Plate Confidence</span>
-              <span id="val-plate-conf" class="mono">0.30</span>
+              <span id="val-plate-conf" class="mono">0.22</span>
             </div>
-            <input id="slider-plate-conf" type="range" min="10" max="90" value="30" />
+            <input id="slider-plate-conf" type="range" min="10" max="90" value="22" />
           </div>
 
           <div class="slider-group">
             <div class="slider-header">
               <span>OCR Threshold</span>
-              <span id="val-ocr-conf" class="mono">0.25</span>
+              <span id="val-ocr-conf" class="mono">0.20</span>
             </div>
-            <input id="slider-ocr-conf" type="range" min="10" max="90" value="25" />
+            <input id="slider-ocr-conf" type="range" min="10" max="90" value="20" />
           </div>
 
           <div class="field-group" style="margin-top:8px;">
@@ -169,6 +169,17 @@
               <option value="turbo">Turbo 2x (Max Throughput)</option>
               <option value="quality">Full Frame 1x (Zero Skip)</option>
             </select>
+          </div>
+
+          <div class="field-group" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);">
+            <div class="slider-header" style="margin-bottom:6px;">
+              <span>ML Plate Self-Optimizer</span>
+              <span id="ml-badge" class="mono muted-text">Ready</span>
+            </div>
+            <div id="ml-stats-text" class="helper-text mono" style="margin-bottom:8px;">Loading CPU/GPU &amp; ML telemetry...</div>
+            <button id="btn-ml-train" type="button" class="btn btn-secondary btn-sm" style="width:100%;">
+              Train ML Optimizer (CPU+GPU)
+            </button>
           </div>
         </section>
       </aside>
@@ -335,6 +346,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=6"></script>
+  <script src="/static/app.js?v=7"></script>
 </body>
 </html>
