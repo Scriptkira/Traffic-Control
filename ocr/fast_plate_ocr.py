@@ -50,9 +50,14 @@ PROVINCIAL_RE = re.compile(r'^(\d{2,3})([A-Z]{1,4})(\d{4})$')
 # produced strings like '00SHAGAJATI6880' for plate 002JA8480.
 _PLATE_HEADER_RE = re.compile(r'PRADE|PADESH|RADESH|BAGAMAT|BAGMAT')
 
-# Bus route / destination signboards in Kathmandu footage that YOLO
-# occasionally boxes as plates (e.g. '२ सिनमंगल' -> '2SANAMAGALA').
-_SIGNBOARD_RE = re.compile(r'SINAMANG|SANAMAG|MAGALA|RATNAP|KALANK|SAMAKH')
+# Bus route / destination signboards & non-plate text in Kathmandu footage that
+# YOLO occasionally boxes as plates (e.g. '२ सिनमंगल' -> '2SANAMAGALA',
+# 'SANANGANGA997', 'SAMA99').
+_SIGNBOARD_RE = re.compile(
+    r'SINAMANG|SANAMAG|SANANGA|MAGALA|RATNAP|KALANK|SAMAKH|GONGAB|GANGAB|'
+    r'CHABAH|KOTES|BOUDH|^SAMA\d*$'
+)
+_LONG_WORD_RE = re.compile(r'[A-Z]{6,}')
 
 # The zone codes that can legitimately open a Nepali plate, romanized
 # the same way ocr/text_normalize.py transliterates them. These are the
@@ -447,6 +452,10 @@ class FastPlateReader:
             # consensus votes accordingly.
             confidence = min(1.0, max(confidence + 0.15, 0.40))
             return snapped, confidence, True
+        if _LONG_WORD_RE.search(cleaned):
+            # Genuine Nepali plates never carry 6+ consecutive English
+            # letters without an intervening lot/registration digit.
+            return None
         return cleaned, confidence, False
 
     def _preprocess(self, crop: np.ndarray) -> np.ndarray:
