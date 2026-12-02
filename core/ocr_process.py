@@ -23,6 +23,7 @@ where plate detection found nothing.
 
 import logging
 import os
+import queue
 import sys
 from collections import defaultdict
 
@@ -61,7 +62,13 @@ class _StageStats:
         )
 
 
-def plate_ocr_process_main(in_q, out_q, log_level: int = logging.INFO):
+def plate_ocr_process_main(
+    in_q,
+    out_q,
+    log_level: int = logging.INFO,
+    shared_plate_conf=None,
+    shared_ocr_conf=None,
+):
     """Entry point for the OCR child process."""
     logging.basicConfig(
         level=log_level,
@@ -109,116 +116,161 @@ def plate_ocr_process_main(in_q, out_q, log_level: int = logging.INFO):
     out_q.put(("ready", None))
     logger.info("OCR process ready.")
 
-    while True:
-        item = in_q.get()
-        if item is None:
-            break
+    def _apply_cfg(cfg):
+        cfg = cfg or {}
+        if "plate_conf" in cfg and cfg["plate_conf"] is not None:
+            plate_detector.confidence = float(cfg["plate_conf"])
+        if "ocr_conf" in cfg and cfg["ocr_conf"] is not None:
+            plate_reader.conf_threshold = float(cfg["ocr_conf"])
 
-        if isinstance(item, tuple) and len(item) == 2 and item[0] == "__config__":
-            cfg = item[1] or {}
-            if "plate_conf" in cfg and cfg["plate_conf"] is not None:
-                plate_detector.confidence = float(cfg["plate_conf"])
-            if "ocr_conf" in cfg and cfg["ocr_conf"] is not None:
-                plate_reader.conf_threshold = float(cfg["ocr_conf"])
+    stop_requested = False
+    while not stop_requested:
+        if shared_plate_conf is not None:
+            plate_detector.confidence = float(shared_plate_conf.value)
+        if shared_ocr_conf is not None:
+            plate_reader.conf_threshold = float(shared_ocr_conf.value)
+
+        first = in_q.get()
+        if first is None:
+            break
+        if isinstance(first, tuple) and len(first) == 2 and first[0] == "__config__":
+            _apply_cfg(first[1])
             continue
 
-        track_id, proc_crop, hires_crop, vehicle_bbox, other_bboxes = item
-        stats.bump("jobs")
-        job_no = stats.counts["jobs"]
-        try:
-            ch, cw = proc_crop.shape[:2]
+        raw_batch = [first]
+        while len(raw_batch) < 12:
+            try:
+                nxt = in_q.get_nowait()
+            except queue.Empty:
+                break
+            if nxt is None:
+                stop_requested = True
+                break
+            if isinstance(nxt, tuple) and len(nxt) == 2 and nxt[0] == "__config__":
+                _apply_cfg(nxt[1])
+                continue
+            raw_batch.append(nxt)
+
+        prepared = []
+        det_imgs = []
+        for item in raw_batch:
+            track_id, proc_info, hires_crop, vehicle_bbox, other_bboxes = item
+            stats.bump("jobs")
+            job_no = stats.counts["jobs"]
+            if isinstance(proc_info, tuple):
+                cw, ch = proc_info
+            elif proc_info is not None:
+                ch, cw = proc_info.shape[:2]
+            else:
+                cw = ch = 0
+
             if cw < 20 or ch < 20:
                 stats.bump("roi_too_small")
                 continue
 
-            # Detect plates on hires_crop when available so downscaled frame
-            # processing (720p for 60-120 FPS) never hides small plates from YOLO.
-            det_img = hires_crop if (hires_crop is not None and hires_crop.size > 0) else proc_crop
-            dh, dw = det_img.shape[:2]
-            candidates = plate_detector.detect_in_roi(det_img, (0, 0, dw, dh))
-            if not candidates:
-                stats.bump("no_candidates")
-                logger.debug(
-                    f"track {track_id}: no plate candidates in "
-                    f"{dw}x{dh} vehicle ROI"
-                )
-                if diag and empty_roi_dumps[track_id] < empty_roi_cap:
-                    empty_roi_dumps[track_id] += 1
-                    _dump(det_img, f"t{track_id}_j{job_no}_roi_nocand.png")
-                continue
-
-            logger.debug(
-                f"track {track_id}: {len(candidates)} plate candidate(s), "
-                f"conf={[f'{c.confidence:.2f}' for c in candidates]}"
+            det_img = (
+                hires_crop
+                if (hires_crop is not None and hires_crop.size > 0)
+                else proc_info
             )
-
-            vx1, vy1 = vehicle_bbox[0], vehicle_bbox[1]
-            # Scale detected coordinates back to proc_frame space for annotation
-            inv_sx = cw / max(1, dw)
-            inv_sy = ch / max(1, dh)
-
-            # Pick the best candidate that plausibly belongs to this
-            # vehicle (candidates are already sorted by confidence).
-            picked = None
-            for c in candidates:
-                fb = (
-                    int(c.bbox[0] * inv_sx) + vx1,
-                    int(c.bbox[1] * inv_sy) + vy1,
-                    int(c.bbox[2] * inv_sx) + vx1,
-                    int(c.bbox[3] * inv_sy) + vy1,
-                )
-                cx, cy = (fb[0] + fb[2]) / 2, (fb[1] + fb[3]) / 2
-                if not _bbox_contains(vehicle_bbox, cx, cy) and any(
-                    _bbox_contains(ob, cx, cy) for ob in other_bboxes
-                ):
-                    continue  # plate belongs to a neighboring vehicle
-                picked = (c, fb)
-                break
-
-            if picked is None:
-                stats.bump("all_neighbor_owned")
-                logger.debug(
-                    f"track {track_id}: all candidates rejected as "
-                    "neighbor-owned"
-                )
+            if det_img is None or not hasattr(det_img, "shape") or det_img.size == 0:
+                stats.bump("roi_too_small")
                 continue
-            cand, plate_bbox = picked
-            ocr_crop = cand.crop
 
-            stats.bump("ocr_attempted")
-            ocr_result = plate_reader.read(ocr_crop)
-            if ocr_result is None:
-                stats.bump("ocr_rejected")
+            prepared.append((track_id, cw, ch, det_img, vehicle_bbox, other_bboxes, job_no))
+            det_imgs.append(det_img)
+
+        if not det_imgs:
+            continue
+
+        batch_candidates = plate_detector.detect_in_crops_batch(det_imgs)
+
+        for (track_id, cw, ch, det_img, vehicle_bbox, other_bboxes, job_no), candidates in zip(
+            prepared, batch_candidates
+        ):
+            try:
+                dh, dw = det_img.shape[:2]
+                if not candidates:
+                    stats.bump("no_candidates")
+                    logger.debug(
+                        f"track {track_id}: no plate candidates in "
+                        f"{dw}x{dh} vehicle ROI"
+                    )
+                    if diag and empty_roi_dumps[track_id] < empty_roi_cap:
+                        empty_roi_dumps[track_id] += 1
+                        _dump(det_img, f"t{track_id}_j{job_no}_roi_nocand.png")
+                    continue
+
                 logger.debug(
-                    f"track {track_id}: OCR rejected "
-                    f"{ocr_crop.shape[1]}x{ocr_crop.shape[0]} plate crop "
-                    f"(det conf {cand.confidence:.2f}) — see fast_plate_ocr "
-                    "debug logs for the reason"
+                    f"track {track_id}: {len(candidates)} plate candidate(s), "
+                    f"conf={[f'{c.confidence:.2f}' for c in candidates]}"
+                )
+
+                vx1, vy1 = vehicle_bbox[0], vehicle_bbox[1]
+                inv_sx = cw / max(1, dw)
+                inv_sy = ch / max(1, dh)
+
+                picked = None
+                for c in candidates:
+                    fb = (
+                        int(c.bbox[0] * inv_sx) + vx1,
+                        int(c.bbox[1] * inv_sy) + vy1,
+                        int(c.bbox[2] * inv_sx) + vx1,
+                        int(c.bbox[3] * inv_sy) + vy1,
+                    )
+                    cx, cy = (fb[0] + fb[2]) / 2, (fb[1] + fb[3]) / 2
+                    if not _bbox_contains(vehicle_bbox, cx, cy) and any(
+                        _bbox_contains(ob, cx, cy) for ob in other_bboxes
+                    ):
+                        continue
+                    picked = (c, fb)
+                    break
+
+                if picked is None:
+                    stats.bump("all_neighbor_owned")
+                    logger.debug(
+                        f"track {track_id}: all candidates rejected as "
+                        "neighbor-owned"
+                    )
+                    continue
+                cand, plate_bbox = picked
+                ocr_crop = cand.crop
+
+                stats.bump("ocr_attempted")
+                try:
+                    ocr_result = plate_reader.read(ocr_crop, det_conf=cand.confidence)
+                except TypeError:
+                    ocr_result = plate_reader.read(ocr_crop)
+                if ocr_result is None:
+                    stats.bump("ocr_rejected")
+                    logger.debug(
+                        f"track {track_id}: OCR rejected "
+                        f"{ocr_crop.shape[1]}x{ocr_crop.shape[0]} plate crop "
+                        f"(det conf {cand.confidence:.2f}) — see fast_plate_ocr "
+                        "debug logs for the reason"
+                    )
+                    if diag:
+                        _dump(ocr_crop, f"t{track_id}_j{job_no}_rej.png")
+                    continue
+
+                plate_text, confidence = ocr_result
+                stats.bump("accepted")
+                logger.debug(
+                    f"track {track_id}: OCR accepted '{plate_text}' "
+                    f"conf={confidence:.2f}"
                 )
                 if diag:
-                    _dump(ocr_crop, f"t{track_id}_j{job_no}_rej.png")
-                continue
-
-            plate_text, confidence = ocr_result
-            stats.bump("accepted")
-            logger.debug(
-                f"track {track_id}: OCR accepted '{plate_text}' "
-                f"conf={confidence:.2f}"
-            )
-            if diag:
-                safe = "".join(ch for ch in plate_text if ch.isalnum())
-                _dump(ocr_crop, f"t{track_id}_j{job_no}_ok_{safe}_{confidence:.2f}.png")
-            ok_jpg, jpg_buf = cv2.imencode(
-                ".jpg", ocr_crop, [cv2.IMWRITE_JPEG_QUALITY, 85]
-            )
-            crop_jpeg = jpg_buf.tobytes() if ok_jpg else None
-            out_q.put(
-                ("plate", (track_id, plate_text, confidence, plate_bbox, vehicle_bbox, crop_jpeg))
-            )
-        except Exception as e:
-            # Never silent: a broken stage inside this process is
-            # invisible from the parent unless it reaches the log.
-            logger.warning(f"Plate work failed for track {track_id}: {e}")
+                    safe = "".join(ch for ch in plate_text if ch.isalnum())
+                    _dump(ocr_crop, f"t{track_id}_j{job_no}_ok_{safe}_{confidence:.2f}.png")
+                ok_jpg, jpg_buf = cv2.imencode(
+                    ".jpg", ocr_crop, [cv2.IMWRITE_JPEG_QUALITY, 85]
+                )
+                crop_jpeg = jpg_buf.tobytes() if ok_jpg else None
+                out_q.put(
+                    ("plate", (track_id, plate_text, confidence, plate_bbox, vehicle_bbox, crop_jpeg))
+                )
+            except Exception as e:
+                logger.warning(f"Plate work failed for track {track_id}: {e}")
 
     stats.log_summary()
     logger.info("OCR process shutting down.")

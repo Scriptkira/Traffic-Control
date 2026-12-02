@@ -31,6 +31,9 @@ class VehicleRecord:
     crossed_tripwire: bool = False
     logged: bool = False
     frames_seen: int = 0
+    ocr_attempts: int = 0
+    ocr_last_frame: int = -100
+    best_ocr_area: float = 0.0
     last_bbox: Optional[tuple] = None
 
     # History of raw readings: list of (plate_text, confidence, area)

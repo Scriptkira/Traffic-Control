@@ -225,7 +225,7 @@ class FastPlateReader:
 
     # ── Public API ──────────────────────────────────────────────────
 
-    def read(self, plate_crop: np.ndarray) -> Optional[Tuple[str, float]]:
+    def read(self, plate_crop: np.ndarray, det_conf: float = 1.0) -> Optional[Tuple[str, float]]:
         """
         Read text from a plate crop.
 
@@ -347,7 +347,7 @@ class FastPlateReader:
             deva_detected = any(
                 _DEVANAGARI_RE.search(t) for t, _ in pairs
             )
-            if not deva_detected and plate_crop.shape[0] >= 40:
+            if not deva_detected and plate_crop.shape[0] >= 22:
                 en_pairs = self._recognize_en_strips(strips)
                 en_scored = self._score_lines(en_pairs) if en_pairs else None
                 if en_scored is not None and en_scored[2]:
@@ -357,23 +357,49 @@ class FastPlateReader:
                 ):
                     scored = en_scored
 
-            # 2) If still not format-valid on a genuinely close-up tall crop
-            #    (using ORIGINAL crop height, not upscaled gray, so tiny
-            #    16-40px crops never trigger heavy CRAFT detection), run
-            #    CRAFT line detection fallback.
+            # Geometric mid-split rescue for tilted/dark boxy two-line plates
+            # (aspect < 2.3) when projection splitting collapsed to 1 strip.
             if (
-                plate_crop.shape[0] >= 55
-                and plate_crop.shape[1] >= 80
-                and len(strips) == 1
+                len(strips) == 1
+                and det_conf >= 0.28
+                and plate_crop.shape[0] >= 24
+                and (gray.shape[1] / max(1, gray.shape[0])) < 2.3
                 and (scored is None or not scored[2])
             ):
-                craft_scored = self._craft_fallback(gray)
+                mid = int(gray.shape[0] * 0.48)
+                mid_strips = [self._tighten(gray[:mid]), self._tighten(gray[mid:])]
+                mid_pairs = self._recognize_en_strips(mid_strips)
+                if mid_pairs:
+                    mid_scored = self._score_lines(mid_pairs)
+                    if mid_scored is not None:
+                        if mid_scored[2]:
+                            return mid_scored[0], mid_scored[1]
+                        if scored is None or (len(mid_scored[0]), mid_scored[1]) > (len(scored[0]), scored[1]):
+                            scored = mid_scored
+
+            # 2) Clean 3x grayscale CRAFT fallback (without sharpen/CLAHE ringing):
+            #    runs whenever the fast pass didn't achieve format_valid (both
+            #    1-strip AND mis-split 2-strip plates) on readable 24px+ crops.
+            if (
+                det_conf >= 0.30
+                and plate_crop.shape[0] >= 24
+                and plate_crop.shape[1] >= 48
+                and (scored is None or not scored[2])
+            ):
+                raw_g = (
+                    cv2.cvtColor(plate_crop, cv2.COLOR_BGR2GRAY)
+                    if plate_crop.ndim == 3
+                    else plate_crop
+                )
+                scale_c = 3.0 if raw_g.shape[0] < 96 else 1.5
+                clean_big = cv2.resize(
+                    raw_g, None, fx=scale_c, fy=scale_c, interpolation=cv2.INTER_CUBIC
+                )
+                craft_scored = self._craft_fallback(clean_big)
                 if craft_scored is not None:
                     if craft_scored[2]:
                         return craft_scored[0], craft_scored[1]
-                    if not deva_detected and (
-                        scored is None or (len(craft_scored[0]), craft_scored[1]) > (len(scored[0]), scored[1])
-                    ):
+                    if scored is None or (len(craft_scored[0]), craft_scored[1]) > (len(scored[0]), scored[1]):
                         scored = craft_scored
 
             if scored is None:
@@ -386,7 +412,11 @@ class FastPlateReader:
             text, confidence, format_valid = scored
             if format_valid:
                 return text, confidence
-            if len(text) >= self.min_length and confidence >= self.conf_threshold:
+            if (
+                len(text) >= self.min_length
+                and confidence >= self.conf_threshold
+                and any(ch.isdigit() for ch in text)
+            ):
                 # Partial reads (digits-only tails, garbled letter
                 # zones, provincial-format bodies PLATE_RE can't model)
                 # stay valid consensus input: the right-aligned char
@@ -535,8 +565,9 @@ class FastPlateReader:
 
         tall = (w / max(1, h)) < 2.2
         thresh_modes = [cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU]
-        if np.median(gray) < 115:
-            # Dark-background plates (red/black Nepali plates) have light text.
+        if np.median(gray) < 155:
+            # Dark-background plates (red/black Nepali plates, even after CLAHE)
+            # have light text.
             thresh_modes.append(cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
         for mode in thresh_modes:
@@ -627,8 +658,7 @@ class FastPlateReader:
         h, w = gray.shape[:2]
 
         best = (None, None, 1.0)  # (gray, binary, valley_ratio)
-        for t in (-0.30, -0.25, -0.20, -0.15, -0.10, -0.05,
-                  0.05, 0.10, 0.15, 0.20, 0.25, 0.30):
+        for t in (-0.25, -0.15, -0.08, 0.08, 0.15, 0.25):
             pad = int(abs(t) * w) + 1
             ty = pad if t < 0 else 0
             m = np.float32([[1, 0, 0], [t, 1, ty]])

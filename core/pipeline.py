@@ -93,26 +93,36 @@ class ANPRPipeline:
         # dropped and the vehicle retries on its next cadence slot.
         # Results come back on _ocr_out and are applied each frame by
         # _apply_ocr_results().
-        self._ocr_in: mp.Queue = mp.Queue(maxsize=8)
+        self._ocr_in: mp.Queue = mp.Queue(maxsize=16)
         self._ocr_out: mp.Queue = mp.Queue()
+        self._shared_plate_conf = mp.Value("d", float(config.PLATE_CONFIDENCE))
+        self._shared_ocr_conf = mp.Value("d", float(config.OCR_CONFIDENCE_THRESHOLD))
+        self._ocr_procs = []
         self._ocr_proc = None
 
         if not self.no_ocr:
-            self._ocr_proc = mp.Process(
-                target=plate_ocr_process_main,
-                args=(
-                    self._ocr_in,
-                    self._ocr_out,
-                    logging.getLogger().getEffectiveLevel(),
-                ),
-                daemon=True,
-            )
-            self._ocr_proc.start()
-            logger.info("Waiting for OCR process to load its models...")
-            kind, _ = self._ocr_out.get(timeout=300)
-            if kind != "ready":
-                raise RuntimeError(f"OCR process sent unexpected message: {kind}")
-            logger.info("OCR process ready.")
+            num_workers = max(1, int(getattr(config, "OCR_WORKERS", 1)))
+            for idx in range(num_workers):
+                proc = mp.Process(
+                    target=plate_ocr_process_main,
+                    args=(
+                        self._ocr_in,
+                        self._ocr_out,
+                        logging.getLogger().getEffectiveLevel(),
+                        self._shared_plate_conf,
+                        self._shared_ocr_conf,
+                    ),
+                    daemon=True,
+                )
+                proc.start()
+                self._ocr_procs.append(proc)
+            self._ocr_proc = self._ocr_procs[0]
+            logger.info(f"Waiting for {num_workers} OCR worker process(es) to load models...")
+            for _ in range(num_workers):
+                kind, _ = self._ocr_out.get(timeout=300)
+                if kind != "ready":
+                    raise RuntimeError(f"OCR process sent unexpected message: {kind}")
+            logger.info(f"All {num_workers} OCR worker process(es) ready.")
         else:
             logger.info("OCR process disabled (--no-ocr).")
 
@@ -254,26 +264,40 @@ class ANPRPipeline:
             )
             bw = max(0, bbox[2] - bbox[0])
             bh = max(0, bbox[3] - bbox[1])
+            area = float(bw * bh)
+            cooldown = (
+                4
+                if record.ocr_attempts < 2
+                else (8 if record.ocr_attempts < 5 else 18)
+            )
+            grew = record.ocr_attempts > 0 and area > (record.best_ocr_area * 1.40)
             if (
                 not self.no_ocr
                 and not confirmed
-                and bw >= 60
-                and bh >= 50
-                and (self.frame_count + track_id) % ocr_every == 0
+                and bw >= 46
+                and bh >= 38
+                and (grew or (self.frame_count - record.ocr_last_frame) >= cooldown)
             ):
-                # Prioritize largest/closest foreground vehicles for OCR budget
-                ocr_candidates.append((bw * bh, track_id, bbox))
+                # Tier 0: brand-new foreground vehicle (never tried yet)
+                # Tier 1: vehicle moved significantly closer (plate larger)
+                # Tier 2: round-robin retry (fewest attempts, largest area)
+                tier = 0 if record.ocr_attempts == 0 else (1 if grew and record.ocr_attempts < 4 else 2)
+                ocr_candidates.append((tier, record.ocr_attempts, -area, track_id, bbox, record, area))
 
             projected_by_idx[idx] = record.project_plate_bbox(bbox)
 
         if ocr_candidates:
-            ocr_candidates.sort(reverse=True)
-            for _, track_id, bbox in ocr_candidates:
+            ocr_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+            for _, _, _, track_id, bbox, record, area in ocr_candidates:
                 if ocr_reads_done >= ocr_budget:
                     break
                 if self._enqueue_plate_work(
                     track_id, bbox, frame, hires_frame, hires_scale, tracked_objects
                 ):
+                    record.ocr_attempts += 1
+                    record.ocr_last_frame = self.frame_count
+                    if area > record.best_ocr_area:
+                        record.best_ocr_area = area
                     ocr_reads_done += 1
 
         # ── Step 4b: Per-vehicle annotation ──
@@ -401,15 +425,15 @@ class ANPRPipeline:
         if self._ocr_in.full():
             return False
 
-        # Copies — these are views into frame buffers the main loop
-        # immediately moves on from.
-        proc_crop = frame[vy1:vy2, vx1:vx2].copy()
+        # Only pickle hires_crop when available (ocr_process scales coords back
+        # using (cw, ch)); skips redundant proc_crop copy/IPC serialization.
         hires_crop = None
         if hires_frame is not None:
             s = hires_scale
             hires_crop = hires_frame[
                 int(vy1 * s):int(vy2 * s), int(vx1 * s):int(vx2 * s)
             ].copy()
+        proc_payload = (vx2 - vx1, vy2 - vy1) if hires_crop is not None else frame[vy1:vy2, vx1:vx2].copy()
 
         # Neighbor bboxes so the worker can reject plates that physically
         # sit on an overlapping vehicle.
@@ -417,7 +441,7 @@ class ANPRPipeline:
 
         try:
             self._ocr_in.put_nowait(
-                (track_id, proc_crop, hires_crop, (vx1, vy1, vx2, vy2), other_bboxes)
+                (track_id, proc_payload, hires_crop, (vx1, vy1, vx2, vy2), other_bboxes)
             )
             return True
         except queue.Full:
@@ -552,42 +576,40 @@ class ANPRPipeline:
             v = max(0.05, min(0.95, float(vehicle_conf)))
             config.VEHICLE_CONFIDENCE = v
             self.vehicle_detector.confidence = v
-        if ocr_enabled is not None and self._ocr_proc is not None:
+        if ocr_enabled is not None and self._ocr_procs:
             self.no_ocr = not bool(ocr_enabled)
 
-        ocr_cfg = {}
         if plate_conf is not None:
             p = max(0.05, min(0.95, float(plate_conf)))
             config.PLATE_CONFIDENCE = p
-            ocr_cfg["plate_conf"] = p
+            self._shared_plate_conf.value = p
         if ocr_conf is not None:
             o = max(0.05, min(0.95, float(ocr_conf)))
             config.OCR_CONFIDENCE_THRESHOLD = o
-            ocr_cfg["ocr_conf"] = o
-
-        if ocr_cfg and self._ocr_proc is not None:
-            try:
-                self._ocr_in.put_nowait(("__config__", ocr_cfg))
-            except queue.Full:
-                pass
+            self._shared_ocr_conf.value = o
 
     def shutdown(self):
         """
-        Stop the OCR child process cleanly: send the None sentinel, join,
-        and escalate to terminate() if it doesn't exit in time. Without
-        this the daemon process is killed mid-read at interpreter exit,
-        which can leave the parent's queue feeder threads blocked.
+        Stop all OCR child processes cleanly: drain queue, send one None
+        sentinel per worker, join, and escalate to terminate() on timeout.
         """
-        if self._ocr_proc is not None:
-            try:
-                self._ocr_in.put(None, timeout=1.0)
-            except queue.Full:
-                pass
-            self._ocr_proc.join(timeout=5.0)
-            if self._ocr_proc.is_alive():
-                logger.warning("OCR process didn't exit in time — terminating.")
-                self._ocr_proc.terminate()
-                self._ocr_proc.join(timeout=2.0)
+        if self._ocr_procs:
+            while True:
+                try:
+                    self._ocr_in.get_nowait()
+                except queue.Empty:
+                    break
+            for _ in self._ocr_procs:
+                try:
+                    self._ocr_in.put(None, timeout=1.0)
+                except queue.Full:
+                    pass
+            for proc in self._ocr_procs:
+                proc.join(timeout=5.0)
+                if proc.is_alive():
+                    logger.warning("OCR process didn't exit in time — terminating.")
+                    proc.terminate()
+                    proc.join(timeout=2.0)
             self._ocr_in.cancel_join_thread()
             self._ocr_out.cancel_join_thread()
 

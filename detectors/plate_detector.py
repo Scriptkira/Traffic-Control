@@ -223,6 +223,68 @@ class PlateDetector:
 
         return results
 
+    def detect_in_crops_batch(
+        self,
+        crops: List[np.ndarray],
+    ) -> List[List[PlateDetection]]:
+        """
+        Batch-detect plates across already-sliced vehicle ROI crops in a
+        single YOLO inference call. Returned bboxes are in each crop's
+        local pixel coordinates.
+        """
+        if not crops:
+            return []
+
+        if not self.use_yolo:
+            return [
+                self.detect_in_roi(crop, (0, 0, crop.shape[1], crop.shape[0]))
+                for crop in crops
+            ]
+
+        results: List[List[PlateDetection]] = [[] for _ in crops]
+        valid_crops = []
+        idx_map = []
+        for i, crop in enumerate(crops):
+            if crop is not None and crop.size > 0 and crop.shape[0] >= 20 and crop.shape[1] >= 20:
+                valid_crops.append(crop)
+                idx_map.append(i)
+
+        if not valid_crops:
+            return results
+
+        try:
+            yolo_results = self.model(
+                valid_crops,
+                conf=self.confidence,
+                device=self.device,
+                quantize=16 if self.half else None,
+                verbose=False,
+            )
+            for j, res in enumerate(yolo_results):
+                if res.boxes is None or len(res.boxes) == 0:
+                    continue
+                crop = valid_crops[j]
+                ch, cw = crop.shape[:2]
+                orig_idx = idx_map[j]
+                for k in range(len(res.boxes)):
+                    b = res.boxes.xyxy[k].cpu().numpy().astype(int)
+                    conf = float(res.boxes.conf[k].cpu().numpy())
+                    px1, py1, px2, py2 = _pad_bbox(b[0], b[1], b[2], b[3], cw, ch)
+                    plate_crop = crop[py1:py2, px1:px2]
+                    if plate_crop.size > 0:
+                        results[orig_idx].append(
+                            PlateDetection(
+                                bbox=(px1, py1, px2, py2),
+                                confidence=conf,
+                                crop=plate_crop,
+                            )
+                        )
+                results[orig_idx].sort(key=lambda d: d.confidence, reverse=True)
+        except Exception as e:
+            logger.debug(f"Batched crop YOLO plate detection failed: {e}")
+
+        return results
+
     def _detect_yolo(
         self,
         frame: np.ndarray,

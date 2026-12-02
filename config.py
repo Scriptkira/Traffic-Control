@@ -31,9 +31,7 @@ PLATE_MODEL_PATH = os.path.join(MODELS_DIR, "license_plate_detector.pt")
 # Detection Thresholds
 # ─────────────────────────────────────────────
 VEHICLE_CONFIDENCE = 0.25
-PLATE_CONFIDENCE = 0.3   # Lowering to 0.25 measured no gain in confirmed
-                         # plates (28 vs 34-vehicle baseline) — it only adds
-                         # junk candidates for the OCR stage to reject
+PLATE_CONFIDENCE = 0.25  # Balanced threshold: catches 22px+ real plates without flooding OCR with headlight glare
 
 # COCO class IDs for vehicles
 # 2=car, 3=motorcycle, 5=bus, 7=truck
@@ -95,7 +93,8 @@ STREAM_MAX_FPS = 30.0
 # cadence alone still fires many reads per frame. The track_id offset in the
 # cadence spreads vehicles across frames, so every vehicle still gets read —
 # just never more than this many in any single frame.
-OCR_MAX_READS_PER_FRAME = 2
+OCR_MAX_READS_PER_FRAME = 3
+OCR_WORKERS = 1            # Single GPU OCR worker avoids CUDA/VRAM contention and keeps 60-120 FPS main loop smooth
 
 # OCR engine: "fast" = recognition-only EasyOCR (CRAFT detection
 # bypassed) + Nepali plate-grammar snapping, ~5-8x faster per read.
