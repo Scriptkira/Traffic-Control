@@ -47,7 +47,7 @@ OCR_CONFIDENCE_THRESHOLD = 0.25
 OCR_LANGUAGES = ["ne", "en"]
 OCR_CHAR_WHITELIST = None  # Must stay None to allow Devanagari characters
 OCR_MIN_PLATE_LENGTH = 4   # Reject readings shorter than 4 chars (eliminates 3-char noise like 'PHA', '3KA')
-OCR_MAX_PLATE_LENGTH = 15  # Reject readings longer than this
+OCR_MAX_PLATE_LENGTH = 11  # Valid Nepali zonal/provincial plates are at most 11 chars (blocks multi-line bleed)
 OCR_MIN_CROP_HEIGHT = 16   # Skip OCR below this crop height (px) — smaller crops
                            # measured consistently <0.1 raw confidence (pure noise)
 
@@ -71,7 +71,7 @@ OCR_EVERY_N_FRAMES = 6     # Per-vehicle OCR cadence (offset by track_id)
 # (N-1 frames of Kalman-predicted output between real detector results).
 # Sized for a ~12Hz detector under a 40-60 FPS frame loop: up to ~7
 # frames can pass between detector results.
-DETECT_EVERY_N_FRAMES = 14
+DETECT_EVERY_N_FRAMES = 18
 
 # Cap the async detector thread's rate. ~20 Hz keeps vehicle tracking smooth
 # at 60-120 FPS without starving the frame loop of CPU/GIL time.
@@ -134,11 +134,9 @@ OCR_STATS_EVERY_N_JOBS = 200
 # ─────────────────────────────────────────────
 # Tracker (SORT) Settings
 # ─────────────────────────────────────────────
-TRACKER_MAX_AGE = 30       # Frames to keep a track without detection
-TRACKER_MIN_HITS = 2       # Min detections before a track is output — filters
-                           # one-frame YOLO flicker (validated 2026-07-09: cuts
-                           # spurious track IDs ~24% on dense-traffic footage)
-TRACKER_IOU_THRESHOLD = 0.3
+TRACKER_MAX_AGE = 40       # Frames to keep a track without detection
+TRACKER_MIN_HITS = 3       # Min detections before a track is output — cuts 2-frame flicker & ID churn
+TRACKER_IOU_THRESHOLD = 0.25
 
 # ─────────────────────────────────────────────
 # Tripwire / Trigger Line

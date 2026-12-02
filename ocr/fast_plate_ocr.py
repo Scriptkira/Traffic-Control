@@ -136,7 +136,13 @@ def snap_to_plate_grammar(text: str) -> Tuple[str, bool]:
         if not tail.isdigit():
             continue
 
-        # Zonal head: letters-digit(s)-letters.
+        # Zonal head: letters-digit(s)-letters (with BA[T/I]HA -> BA1HA
+        # serif-1 normalization on English tempo plates).
+        if re.match(r'^BA[TI]HA$', head):
+            candidate = f"BA1HA{tail}"
+            if PLATE_RE.match(candidate):
+                return candidate, True
+
         m = re.match(r'^([A-Z018]{1,4}?)([\dOIL]{1,2})([A-Z018]{1,4})$', head)
         if m:
             p1 = m.group(1).translate(_TO_LETTER)
@@ -259,17 +265,22 @@ class FastPlateReader:
                 # digits-only whenever the batched pass lost line 1.
                 if self._line_empty(line_results[0]):
                     line_results[0] = self._recognize_strip(strips[0])
-                if self._line_empty(line_results[1]) or not any(
-                    ch.isdigit() for ch in line_results[1][0]
+                deva = any(
+                    not self._line_empty(r) and _DEVANAGARI_RE.search(r[0])
+                    for r in line_results
+                )
+                has_latin_digit = (
+                    not self._line_empty(line_results[1])
+                    and any('0' <= ch <= '9' for ch in line_results[1][0])
+                )
+                if (
+                    self._line_empty(line_results[1])
+                    or not any(ch.isdigit() for ch in line_results[1][0])
+                    or (deva and has_latin_digit)
                 ):
-                    # When any line decoded as Devanagari, the plate is
-                    # Devanagari-script — restrict the digit retry to
-                    # ०-९ so the decoder cannot emit a Latin '8' for ४
-                    # (the measured cross-script digit confusion).
-                    deva = any(
-                        not self._line_empty(r) and _DEVANAGARI_RE.search(r[0])
-                        for r in line_results
-                    )
+                    # When any line decoded as Devanagari, restrict the digit
+                    # retry to ०-९ so cross-script confusion (e.g. ४ -> '8')
+                    # cannot turn BA1HA4050 into BA1HA8050.
                     res = self._recognize_strip(
                         strips[1], digits_only=True, devanagari_digits=deva
                     )
@@ -725,7 +736,10 @@ class FastPlateReader:
                 return None
 
             best = None
-            for rec in (self.en_reader, self.reader):
+            deva_seen = False
+            for rec in (self.reader, self.en_reader):
+                if rec is self.en_reader and deva_seen:
+                    break
                 results = rec.recognize(
                     gray,
                     horizontal_list=boxes,
@@ -736,6 +750,8 @@ class FastPlateReader:
                 )
                 if not results:
                     continue
+                if rec is self.reader:
+                    deva_seen = any(_DEVANAGARI_RE.search(r[1]) for r in results if r[1])
                 results = sorted(
                     results,
                     key=lambda r: (
@@ -748,10 +764,11 @@ class FastPlateReader:
                     for r in results
                     if r[1] and r[1].strip() and float(r[2]) >= self._MIN_LINE_CONF
                 ]
-                if len(pairs) == 2:
+                if len(pairs) >= 2:
                     head_txt = clean_raw_reading(pairs[0][0], 1, 64) or ""
-                    if _PLATE_HEADER_RE.search(head_txt):
-                        pairs = [pairs[1]]
+                    tail_txt = clean_raw_reading(pairs[-1][0], 1, 64) or ""
+                    if _PLATE_HEADER_RE.search(head_txt) or PROVINCIAL_RE.match(tail_txt):
+                        pairs = [pairs[-1]]
                 if not pairs:
                     continue
                 scored = self._score_lines(pairs)

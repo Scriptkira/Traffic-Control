@@ -38,7 +38,9 @@ def test_plate_grammar_and_signboards():
     assert snap_to_plate_grammar("BA1HA4O99") == ("BA1HA4099", True)
     assert snap_to_plate_grammar("002JA8480") == ("002JA8480", True)
     assert classify_plate_read("BA21CHA1710") == "full"
-    assert classify_plate_read("BATHA4162") == "digits"
+    assert classify_plate_read("BATHA4099") == "full"
+    assert snap_to_plate_grammar("BATHA4099") == ("BA1HA4099", True)
+    assert classify_plate_read("XXKA4162") == "digits"
 
     # Devanagari transliteration
     cleaned = clean_raw_reading("बा ७ च ५१८३", 4, 15)
