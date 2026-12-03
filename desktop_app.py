@@ -31,11 +31,12 @@ def _pick_port(preferred: int = 8000) -> int:
     return 8000
 
 
-def _wait_for_server(url: str, timeout: float = 15.0) -> bool:
+def _wait_for_server(url: str, timeout: float = 30.0) -> bool:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            with urllib.request.urlopen(f"{url}/api/health", timeout=1.0) as resp:
+            with opener.open(f"{url}/api/health", timeout=1.0) as resp:
                 if resp.status == 200:
                     return True
         except Exception:

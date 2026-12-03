@@ -55,7 +55,7 @@ _PLATE_HEADER_RE = re.compile(r'PRADE|PADESH|RADESH|BAGAMAT|BAGMAT')
 # 'SANANGANGA997', 'SAMA99').
 _SIGNBOARD_RE = re.compile(
     r'SINAMANG|SANAMAG|SANANGA|MAGALA|RATNAP|KALANK|SAMAKH|GONGAB|GANGAB|'
-    r'CHABAH|KOTES|BOUDH|^SAMA\d*$'
+    r'CHABAH|KOTES|BOUDH|MAITI|MAIT\b|^SAMA\d*$'
 )
 _LONG_WORD_RE = re.compile(r'[A-Z]{6,}')
 
@@ -761,6 +761,25 @@ class FastPlateReader:
                         min(p[0] for p in r[0]),
                     ),
                 )
+                if rec is self.reader and deva_seen and results:
+                    last_box, last_txt, _ = results[-1]
+                    if last_txt and any("0" <= ch <= "9" for ch in last_txt):
+                        xs = [int(round(p[0])) for p in last_box]
+                        ys = [int(round(p[1])) for p in last_box]
+                        bx = [max(0, min(xs)), min(gray.shape[1], max(xs)),
+                              max(0, min(ys)), min(gray.shape[0], max(ys))]
+                        if bx[1] > bx[0] + 4 and bx[3] > bx[2] + 4:
+                            deva_retry = self.reader.recognize(
+                                gray,
+                                horizontal_list=[bx],
+                                free_list=[],
+                                detail=1,
+                                paragraph=False,
+                                contrast_ths=0.0,
+                                allowlist="०१२३४५६७८९",
+                            )
+                            if deva_retry and deva_retry[0][1].strip():
+                                results[-1] = deva_retry[0]
                 pairs = [
                     (r[1], float(r[2]))
                     for r in results

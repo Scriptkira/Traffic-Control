@@ -48,12 +48,12 @@ def test_plate_grammar_and_signboards():
 
     # Signboard & long-word noise filtering
     class _DummyReader:
-        min_length = 4
-        max_length = 15
+        min_length = 3
+        max_length = 11
         _score_lines = FastPlateReader._score_lines
 
     dummy = _DummyReader()
-    for noise in ("SANANGANGA997", "2SINAMANGAL", "SAMA99", "NAGARPALIKA"):
+    for noise in ("SANANGANGA997", "2SINAMANGAL", "SAMA99", "NAGARPALIKA", "BAHC462MAIT"):
         assert dummy._score_lines([(noise, 0.90)]) is None, f"failed to filter noise: {noise}"
 
     # Full, 3-digit half-plate, and consensus upgrade checks
@@ -107,9 +107,12 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _http_json(url: str, payload: dict = None):
     if payload is None:
-        with urllib.request.urlopen(url, timeout=5) as r:
+        with _LOCAL_OPENER.open(url, timeout=5) as r:
             return r.status, json.loads(r.read())
     req = urllib.request.Request(
         url,
@@ -117,7 +120,7 @@ def _http_json(url: str, payload: dict = None):
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=10) as r:
+    with _LOCAL_OPENER.open(req, timeout=10) as r:
         return r.status, json.loads(r.read())
 
 
@@ -141,9 +144,9 @@ def test_fastapi_and_pipeline():
         code, health = _http_json(f"{base}/api/health")
         assert code == 200 and health["model_status"] == "ready"
 
-        with urllib.request.urlopen(f"{base}/", timeout=5) as r:
+        with _LOCAL_OPENER.open(f"{base}/", timeout=5) as r:
             assert r.status == 200
-        with urllib.request.urlopen(f"{base}/static/app.js?v=7", timeout=5) as r:
+        with _LOCAL_OPENER.open(f"{base}/static/app.js?v=7", timeout=5) as r:
             assert r.status == 200
 
         _, ml_st = _http_json(f"{base}/api/ml/status")

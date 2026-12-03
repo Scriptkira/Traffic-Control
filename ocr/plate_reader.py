@@ -53,7 +53,9 @@ class PlateReader:
         logger.info(f"Initializing EasyOCR (languages={langs}, gpu={use_gpu})...")
         easyocr_dir = os.path.join(config.MODELS_DIR, "easyocr")
         reader_kwargs = {"verbose": False}
-        if os.path.isdir(easyocr_dir):
+        if os.path.isdir(easyocr_dir) and any(
+            n.endswith(".pth") for n in os.listdir(easyocr_dir)
+        ):
             reader_kwargs["model_storage_directory"] = easyocr_dir
             reader_kwargs["download_enabled"] = False
         try:

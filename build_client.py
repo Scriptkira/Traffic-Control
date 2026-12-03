@@ -66,6 +66,8 @@ def main():
         "--hidden-import",
         "webview",
         "--hidden-import",
+        "psutil",
+        "--hidden-import",
         "pymongo",
         "--hidden-import",
         "bson",
