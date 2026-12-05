@@ -134,11 +134,6 @@ def plate_ocr_process_main(
 
     stop_requested = False
     while not stop_requested:
-        if shared_plate_conf is not None:
-            plate_detector.confidence = float(shared_plate_conf.value)
-        if shared_ocr_conf is not None:
-            plate_reader.conf_threshold = float(shared_ocr_conf.value)
-
         first = in_q.get()
         if first is None:
             break
@@ -147,7 +142,7 @@ def plate_ocr_process_main(
             continue
 
         raw_batch = [first]
-        while len(raw_batch) < 12:
+        while len(raw_batch) < 8:
             try:
                 nxt = in_q.get_nowait()
             except queue.Empty:
@@ -160,10 +155,16 @@ def plate_ocr_process_main(
                 continue
             raw_batch.append(nxt)
 
+        if shared_plate_conf is not None:
+            plate_detector.confidence = float(shared_plate_conf.value)
+        if shared_ocr_conf is not None:
+            plate_reader.conf_threshold = float(shared_ocr_conf.value)
+
         prepared = []
         det_imgs = []
         for item in raw_batch:
-            track_id, proc_info, hires_crop, vehicle_bbox, other_bboxes = item
+            track_id, proc_info, hires_crop, vehicle_bbox, other_bboxes = item[:5]
+            session_seq = item[5] if len(item) > 5 else 0
             stats.bump("jobs")
             job_no = stats.counts["jobs"]
             if isinstance(proc_info, tuple):
@@ -186,7 +187,7 @@ def plate_ocr_process_main(
                 stats.bump("roi_too_small")
                 continue
 
-            prepared.append((track_id, cw, ch, det_img, vehicle_bbox, other_bboxes, job_no))
+            prepared.append((track_id, cw, ch, det_img, vehicle_bbox, other_bboxes, job_no, session_seq))
             det_imgs.append(det_img)
 
         if not det_imgs:
@@ -194,7 +195,7 @@ def plate_ocr_process_main(
 
         batch_candidates = plate_detector.detect_in_crops_batch(det_imgs)
 
-        for (track_id, cw, ch, det_img, vehicle_bbox, other_bboxes, job_no), candidates in zip(
+        for (track_id, cw, ch, det_img, vehicle_bbox, other_bboxes, job_no, session_seq), candidates in zip(
             prepared, batch_candidates
         ):
             try:
@@ -219,7 +220,7 @@ def plate_ocr_process_main(
                 inv_sx = cw / max(1, dw)
                 inv_sy = ch / max(1, dh)
 
-                picked = None
+                valid_cands = []
                 for c in candidates:
                     fb = (
                         int(c.bbox[0] * inv_sx) + vx1,
@@ -232,50 +233,73 @@ def plate_ocr_process_main(
                         _bbox_contains(ob, cx, cy) for ob in other_bboxes
                     ):
                         continue
-                    picked = (c, fb)
-                    break
+                    valid_cands.append((c, fb))
+                    if len(valid_cands) >= 2:
+                        break
 
-                if picked is None:
+                if len(valid_cands) == 2 and valid_cands[1][0].confidence < 0.35:
+                    valid_cands = [valid_cands[0]]
+
+                if not valid_cands:
                     stats.bump("all_neighbor_owned")
                     logger.debug(
                         f"track {track_id}: all candidates rejected as "
                         "neighbor-owned"
                     )
                     continue
-                cand, plate_bbox = picked
-                ocr_crop = cand.crop
 
-                stats.bump("ocr_attempted")
-                feats = extract_crop_features(ocr_crop, det_conf=cand.confidence)
                 if job_no % 50 == 0:
                     ml_calibrator.reload_if_updated()
-                ml_prob = ml_calibrator.score(feats)
 
-                try:
-                    ocr_result = plate_reader.read(ocr_crop, det_conf=cand.confidence)
-                except TypeError:
-                    ocr_result = plate_reader.read(ocr_crop)
-                if ocr_result is None:
-                    stats.bump("ocr_rejected")
-                    if job_no % 3 == 0:
-                        ml_recorder.record_ocr_sample(feats, label=0, quality="rej", plate_text="")
-                    logger.debug(
-                        f"track {track_id}: OCR rejected "
-                        f"{ocr_crop.shape[1]}x{ocr_crop.shape[0]} plate crop "
-                        f"(det conf {cand.confidence:.2f}) — see fast_plate_ocr "
-                        "debug logs for the reason"
+                accepted_result = None
+                for cand_idx, (cand, plate_bbox) in enumerate(valid_cands):
+                    ocr_crop = cand.crop
+                    stats.bump("ocr_attempted")
+                    feats = extract_crop_features(ocr_crop, det_conf=cand.confidence)
+                    ml_prob = ml_calibrator.score(feats)
+                    allow_heavy = (
+                        cand_idx == 0
+                        and (ml_prob is None or ml_prob >= max(0.22, ml_calibrator.threshold * 0.50))
                     )
-                    if diag:
-                        _dump(ocr_crop, f"t{track_id}_j{job_no}_rej.png")
+
+                    try:
+                        ocr_result = plate_reader.read(
+                            ocr_crop, det_conf=cand.confidence, allow_heavy=allow_heavy
+                        )
+                    except TypeError:
+                        try:
+                            ocr_result = plate_reader.read(ocr_crop, det_conf=cand.confidence)
+                        except TypeError:
+                            ocr_result = plate_reader.read(ocr_crop)
+
+                    if ocr_result is None:
+                        stats.bump("ocr_rejected")
+                        if job_no % 3 == 0:
+                            ml_recorder.record_ocr_sample(feats, label=0, quality="rej", plate_text="")
+                        logger.debug(
+                            f"track {track_id}: OCR rejected "
+                            f"{ocr_crop.shape[1]}x{ocr_crop.shape[0]} plate crop "
+                            f"(det conf {cand.confidence:.2f})"
+                        )
+                        if diag:
+                            _dump(ocr_crop, f"t{track_id}_j{job_no}_rej.png")
+                        continue
+
+                    accepted_result = (cand, plate_bbox, ocr_crop, feats, ml_prob, ocr_result)
+                    break
+
+                if accepted_result is None:
                     continue
 
+                cand, plate_bbox, ocr_crop, feats, ml_prob, ocr_result = accepted_result
                 plate_text, confidence = ocr_result
                 if ml_prob is not None:
-                    confidence = round(min(1.0, 0.72 * confidence + 0.28 * ml_prob), 4)
+                    confidence = round(min(1.0, 0.75 * confidence + 0.25 * ml_prob), 4)
 
                 from ocr.fast_plate_ocr import classify_plate_read
                 q_label = classify_plate_read(plate_text)
-                ml_recorder.record_ocr_sample(feats, label=1, quality=q_label, plate_text=plate_text)
+                if q_label in ("full", "digits"):
+                    ml_recorder.record_ocr_sample(feats, label=1, quality=q_label, plate_text=plate_text)
                 if q_label == "full":
                     ml_recorder.record_yolo_pseudo_label(det_img, cand.bbox, plate_text)
 
@@ -292,7 +316,7 @@ def plate_ocr_process_main(
                 )
                 crop_jpeg = jpg_buf.tobytes() if ok_jpg else None
                 out_q.put(
-                    ("plate", (track_id, plate_text, confidence, plate_bbox, vehicle_bbox, crop_jpeg))
+                    ("plate", (track_id, plate_text, confidence, plate_bbox, vehicle_bbox, crop_jpeg, session_seq))
                 )
             except Exception as e:
                 logger.warning(f"Plate work failed for track {track_id}: {e}")

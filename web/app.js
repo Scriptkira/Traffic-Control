@@ -204,8 +204,8 @@
     box.innerHTML = recs
       .map(
         (r) =>
-          `<a class="rec-chip" href="${r.url}" download="${r.name}">` +
-          `<span>${r.name}</span><span class="muted-text">${r.size_mb} MB</span></a>`
+          `<a class="rec-chip" href="${r.url}" download="${escapeHtml(r.name)}">` +
+          `<span>${escapeHtml(r.name)}</span><span class="muted-text">${r.size_mb} MB</span></a>`
       )
       .join("");
   }
@@ -351,7 +351,7 @@
     feed.innerHTML = filtered
       .map((r) => {
         const thumb = r.snapshot_file
-          ? `<img class="plate-thumb" src="/snapshots/${r.snapshot_file}" alt="${r.plate_text}" data-full="/snapshots/${r.snapshot_file}" data-caption="${r.plate_text} • ${r.camera_id} • ${r.detected_at}" />`
+          ? `<img class="plate-thumb" src="/snapshots/${encodeURIComponent(r.snapshot_file)}" alt="${escapeHtml(r.plate_text)}" data-full="/snapshots/${encodeURIComponent(r.snapshot_file)}" data-caption="${escapeHtml(r.plate_text)} • ${escapeHtml(r.camera_id)} • ${escapeHtml(r.detected_at)}" />`
           : `<div class="plate-thumb-placeholder">NO CROP</div>`;
         const qCls =
           r.quality === "full"
@@ -412,8 +412,12 @@
       return;
     }
     if (logMode === "watchlist") {
-      const data = await api("/api/watchlist");
-      renderWatchlist(data.items || []);
+      try {
+        const data = await api("/api/watchlist");
+        renderWatchlist(data.items || []);
+      } catch (e) {
+        console.error(e);
+      }
       return;
     }
     const search = encodeURIComponent($("log-search").value.trim());
@@ -686,7 +690,7 @@
     }
   });
 
-  $("btn-sec-enable").addEventListener("click", async () => {
+  async function handleSecEnable() {
     const pw = $("sec-password").value;
     try {
       await api("/api/security/configure", {
@@ -699,7 +703,15 @@
     } catch (err) {
       $("sec-msg").textContent = err.message;
     }
-  });
+  }
+  if ($("sec-password-form")) {
+    $("sec-password-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      handleSecEnable();
+    });
+  } else {
+    $("btn-sec-enable").addEventListener("click", handleSecEnable);
+  }
 
   $("btn-sec-disable").addEventListener("click", async () => {
     await api("/api/security/configure", {
@@ -710,7 +722,7 @@
     await loadSecurityModal();
   });
 
-  $("btn-login").addEventListener("click", async () => {
+  async function handleLogin() {
     $("login-error").classList.add("hidden");
     try {
       await api("/api/auth/login", {
@@ -723,10 +735,18 @@
       $("login-error").textContent = err.message;
       $("login-error").classList.remove("hidden");
     }
-  });
-  $("login-password").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") $("btn-login").click();
-  });
+  }
+  if ($("login-form")) {
+    $("login-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      handleLogin();
+    });
+  } else {
+    $("btn-login").addEventListener("click", handleLogin);
+    $("login-password").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") $("btn-login").click();
+    });
+  }
 
   function openLightbox(src, caption) {
     $("lightbox-img").src = src;
@@ -752,7 +772,7 @@
         badge.textContent = m.model_ready ? "Trained" : "Untrained";
       }
       txt.textContent =
-        `CPU: ${m.cpu_cores}T (${m.cpu_percent}%) • GPU: ${m.gpu_vram_mb}/${m.gpu_vram_total_mb}MB • ` +
+        `CPU: ${m.cpu_cores}T (${m.cpu_percent}%) • RAM: ${m.ram_percent}% • GPU: ${m.gpu_vram_mb}/${m.gpu_vram_total_mb}MB • ` +
         `Samples: ${m.live_samples} • YOLO Crops: ${m.yolo_pseudo_labels}`;
     } catch (_) {}
   }

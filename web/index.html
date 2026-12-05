@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ANPR Surveillance &amp; Plate Intelligence Console</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
   <link rel="stylesheet" href="/static/styles.css?v=5" />
 </head>
 <body>
@@ -318,13 +319,14 @@
       <div id="mongo-msg" class="muted-text" style="margin-top:6px;"></div>
       <div class="divider"></div>
       <h3 class="sub-title">Operator Access Password (PBKDF2-SHA256)</h3>
-      <div class="form-row">
-        <input id="sec-password" type="password" class="input" placeholder="Set password (minimum 4 characters)" />
+      <form id="sec-password-form" class="form-row" autocomplete="off">
+        <input type="text" name="username" autocomplete="username" value="admin" hidden />
+        <input id="sec-password" type="password" class="input" autocomplete="new-password" placeholder="Set password (minimum 4 characters)" />
         <div class="btn-row" style="margin-top:8px;">
-          <button id="btn-sec-enable" type="button" class="btn btn-primary btn-sm">Enable / Update Password</button>
+          <button id="btn-sec-enable" type="submit" class="btn btn-primary btn-sm">Enable / Update Password</button>
           <button id="btn-sec-disable" type="button" class="btn btn-secondary btn-sm">Disable Lock</button>
         </div>
-      </div>
+      </form>
       <div id="sec-msg" class="muted-text" style="margin-top:6px;"></div>
       <div class="divider"></div>
       <div class="card-header-row">
@@ -337,15 +339,16 @@
 
   <!-- Operator Authentication Modal -->
   <div id="login-overlay" class="lightbox hidden">
-    <div class="modal-card" style="max-width:380px;">
+    <form id="login-form" class="modal-card" style="max-width:380px;">
       <h2 class="card-title">Authentication Required</h2>
       <p class="helper-text" style="margin-bottom:12px;">Enter your operator password to access live camera feeds and encrypted plate records.</p>
-      <input id="login-password" type="password" class="input" placeholder="Operator password" />
-      <button id="btn-login" type="button" class="btn btn-primary" style="width:100%;margin-top:10px;">Sign In</button>
+      <input type="text" name="username" autocomplete="username" value="admin" hidden />
+      <input id="login-password" type="password" class="input" autocomplete="current-password" placeholder="Operator password" />
+      <button id="btn-login" type="submit" class="btn btn-primary" style="width:100%;margin-top:10px;">Sign In</button>
       <div id="login-error" class="error-banner hidden"></div>
-    </div>
+    </form>
   </div>
 
-  <script src="/static/app.js?v=7"></script>
+  <script src="/static/app.js?v=8"></script>
 </body>
 </html>

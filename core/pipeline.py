@@ -95,12 +95,13 @@ class ANPRPipeline:
         # dropped and the vehicle retries on its next cadence slot.
         # Results come back on _ocr_out and are applied each frame by
         # _apply_ocr_results().
-        self._ocr_in: mp.Queue = mp.Queue(maxsize=20)
+        self._ocr_in: mp.Queue = mp.Queue(maxsize=28)
         self._ocr_out: mp.Queue = mp.Queue()
         self._shared_plate_conf = mp.Value("d", float(config.PLATE_CONFIDENCE))
         self._shared_ocr_conf = mp.Value("d", float(config.OCR_CONFIDENCE_THRESHOLD))
         self._ocr_procs = []
         self._ocr_proc = None
+        self._session_seq = 0
 
         if not self.no_ocr:
             num_workers = max(1, int(getattr(config, "OCR_WORKERS", 1)))
@@ -135,6 +136,8 @@ class ANPRPipeline:
         # in between — so YOLO never blocks a frame.
         self._det_lock = threading.Lock()
         self._det_pending = None       # newest frame awaiting detection
+        self._det_pending_seq = 0
+        self._det_need_frame = True
         self._det_event = threading.Event()
         self._det_result = None        # latest finished detection list
         self._det_result_fresh = False
@@ -182,10 +185,11 @@ class ANPRPipeline:
         # avoid copying/passing frames that the detector would discard.
         dispatched_det = False
         with self._det_lock:
-            if getattr(self, "_det_need_frame", True):
+            if self._det_need_frame:
                 self._det_pending = (
                     frame.copy() if (not copy_frame and scale == 1.0) else frame
                 )
+                self._det_pending_seq = self._session_seq
                 self._det_need_frame = False
                 dispatched_det = True
             if self._det_result_fresh:
@@ -233,7 +237,6 @@ class ANPRPipeline:
         # Per-vehicle OCR cadence, offset by track_id so vehicles spread
         # across frames instead of all landing on the same one, plus a
         # hard per-frame budget on enqueued plate jobs.
-        ocr_every = getattr(config, "OCR_EVERY_N_FRAMES", 1)
         ocr_budget = getattr(config, "OCR_MAX_READS_PER_FRAME", 2)
         ocr_reads_done = 0
 
@@ -259,20 +262,26 @@ class ANPRPipeline:
             record = self.vehicle_records[track_id]
             record.update_position(bbox)
 
+            has_4_reg_digits = bool(
+                record.best_plate_text
+                and len(record.best_plate_text) >= 4
+                and record.best_plate_text[-4:].isdigit()
+            )
             confirmed = (
                 record.has_plate
                 and record.plate_quality == "full"
+                and has_4_reg_digits
                 and record.best_confidence >= plate_confirm_conf
             )
             bw = max(0, bbox[2] - bbox[0])
             bh = max(0, bbox[3] - bbox[1])
             area = float(bw * bh)
             cooldown = (
-                4
+                3
                 if record.ocr_attempts < 2
-                else (8 if record.ocr_attempts < 5 else 18)
+                else (6 if record.ocr_attempts < 5 else 14)
             )
-            grew = record.ocr_attempts > 0 and area > (record.best_ocr_area * 1.40)
+            grew = record.ocr_attempts > 0 and area > (record.best_ocr_area * 1.35)
             if (
                 not self.no_ocr
                 and not confirmed
@@ -280,11 +289,18 @@ class ANPRPipeline:
                 and bh >= 28
                 and (grew or (self.frame_count - record.ocr_last_frame) >= cooldown)
             ):
-                # Tier 0: brand-new foreground vehicle (never tried yet)
-                # Tier 1: vehicle moved significantly closer (plate larger)
-                # Tier 2: round-robin retry (fewest attempts, largest area)
-                tier = 0 if record.ocr_attempts == 0 else (1 if grew and record.ocr_attempts < 4 else 2)
-                ocr_candidates.append((tier, record.ocr_attempts, -area, track_id, bbox, record, area))
+                if record.ocr_attempts == 0 and area >= 12000:
+                    tier = 0
+                elif record.plate_quality != "full" and grew:
+                    tier = 1
+                elif record.ocr_attempts == 0:
+                    tier = 2
+                elif record.plate_quality != "full":
+                    tier = 3
+                else:
+                    tier = 4
+                attempt_tie = 0 if tier <= 2 else record.ocr_attempts
+                ocr_candidates.append((tier, attempt_tie, -area, track_id, bbox, record, area))
 
             projected_by_idx[idx] = record.project_plate_bbox(bbox)
 
@@ -381,6 +397,7 @@ class ANPRPipeline:
             self._det_event.wait()
             with self._det_lock:
                 work_frame = self._det_pending
+                work_seq = self._det_pending_seq
                 self._det_pending = None
                 self._det_event.clear()
             if work_frame is None:
@@ -390,15 +407,17 @@ class ANPRPipeline:
             detections = self.vehicle_detector.detect(work_frame)
 
             with self._det_lock:
-                self._det_result = detections
-                self._det_result_fresh = True
+                if work_seq == self._session_seq:
+                    self._det_result = detections
+                    self._det_result_fresh = True
 
             leftover = min_interval - (_time.perf_counter() - started)
             if leftover > 0:
                 _time.sleep(leftover)
 
             with self._det_lock:
-                self._det_need_frame = True
+                if self._det_pending is None:
+                    self._det_need_frame = True
 
     def _enqueue_plate_work(
         self,
@@ -443,7 +462,7 @@ class ANPRPipeline:
 
         try:
             self._ocr_in.put_nowait(
-                (track_id, proc_payload, hires_crop, (vx1, vy1, vx2, vy2), other_bboxes)
+                (track_id, proc_payload, hires_crop, (vx1, vy1, vx2, vy2), other_bboxes, self._session_seq)
             )
             return True
         except queue.Full:
@@ -464,7 +483,11 @@ class ANPRPipeline:
             if kind != "plate":
                 continue
 
-            if len(payload) >= 6:
+            if len(payload) >= 7:
+                track_id, plate_text, confidence, plate_bbox, vehicle_bbox, crop_jpeg, msg_seq = payload[:7]
+                if msg_seq != self._session_seq:
+                    continue
+            elif len(payload) >= 6:
                 track_id, plate_text, confidence, plate_bbox, vehicle_bbox, crop_jpeg = payload[:6]
             else:
                 track_id, plate_text, confidence, plate_bbox, vehicle_bbox = payload
@@ -543,18 +566,19 @@ class ANPRPipeline:
 
     def reset_session(self, camera_id: Optional[str] = None):
         """Reset per-source state (tracks, records, logs) without reloading models."""
+        with self._det_lock:
+            self._session_seq += 1
+            self._det_pending = None
+            self._det_result = None
+            self._det_result_fresh = False
+            self._det_need_frame = True
+
         self.tracker.reset()
         self.vehicle_records.clear()
         self.log_panel.clear()
         self.frame_count = 0
         if camera_id:
             self.camera_id = camera_id
-
-        with self._det_lock:
-            self._det_pending = None
-            self._det_result = None
-            self._det_result_fresh = False
-            self._det_need_frame = True
 
         for q in (self._ocr_in, self._ocr_out):
             while True:
@@ -607,11 +631,16 @@ class ANPRPipeline:
                 except queue.Full:
                     pass
             for proc in self._ocr_procs:
-                proc.join(timeout=5.0)
+                proc.join(timeout=6.0)
                 if proc.is_alive():
                     logger.warning("OCR process didn't exit in time — terminating.")
                     proc.terminate()
                     proc.join(timeout=2.0)
+            while True:
+                try:
+                    self._ocr_out.get_nowait()
+                except queue.Empty:
+                    break
             self._ocr_in.cancel_join_thread()
             self._ocr_out.cancel_join_thread()
 

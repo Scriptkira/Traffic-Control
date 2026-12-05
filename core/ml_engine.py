@@ -54,11 +54,11 @@ def configure_full_hardware():
     cpu_n = os.cpu_count() or 4
     try:
         cv2.setUseOptimized(True)
-        cv2.setNumThreads(0)  # Use all logical cores in OpenCV parallel_for_
+        cv2.setNumThreads(min(8, max(2, cpu_n // 2)))
     except Exception:
         pass
     try:
-        torch.set_num_threads(max(2, cpu_n // 2))
+        torch.set_num_threads(max(2, min(6, cpu_n // 2)))
     except Exception:
         pass
     if torch.cuda.is_available():
@@ -137,6 +137,7 @@ class MLCalibrator:
         self.model: Optional[PlateQualityMLP] = None
         self.mean: Optional[np.ndarray] = None
         self.std: Optional[np.ndarray] = None
+        self.threshold: float = 0.5
         self._mtime: float = 0.0
         self.reload_if_updated()
 
@@ -154,6 +155,7 @@ class MLCalibrator:
             self.model = model
             self.mean = np.asarray(ckpt["mean"], dtype=np.float32)
             self.std = np.maximum(1e-5, np.asarray(ckpt["std"], dtype=np.float32))
+            self.threshold = float(ckpt.get("threshold", 0.5))
             self._mtime = mt
             return True
         except Exception as e:
@@ -177,10 +179,14 @@ class MLSampleRecorder:
 
     def __init__(self):
         os.makedirs(ML_DATASET_DIR, exist_ok=True)
-        os.makedirs(os.path.join(ML_YOLO_DIR, "images", "train"), exist_ok=True)
+        yolo_img_dir = os.path.join(ML_YOLO_DIR, "images", "train")
+        os.makedirs(yolo_img_dir, exist_ok=True)
         os.makedirs(os.path.join(ML_YOLO_DIR, "labels", "train"), exist_ok=True)
         self._lock = threading.Lock()
-        self._yolo_saved = 0
+        try:
+            self._yolo_saved = len(glob.glob(os.path.join(yolo_img_dir, "*.jpg")))
+        except Exception:
+            self._yolo_saved = 0
 
     def record_ocr_sample(
         self,
@@ -189,6 +195,8 @@ class MLSampleRecorder:
         quality: str = "rej",
         plate_text: str = "",
     ):
+        if quality == "partial":
+            return
         row = {
             "f": [round(float(v), 5) for v in features],
             "y": int(label),
@@ -272,7 +280,7 @@ def _bootstrap_from_debug_crops(max_samples: int = 1200) -> Tuple[List[List[floa
     return X, y
 
 
-def train_ml_optimizer(finetune_yolo: bool = False, epochs: int = 60) -> Dict:
+def train_ml_optimizer(finetune_yolo: bool = False, epochs: int = 100) -> Dict:
     """
     Train `PlateQualityMLP` on GPU/CPU using live harvested + bootstrapped data
     and optionally fine-tune the YOLOv8 plate detector on pseudo-labeled crops.
@@ -314,6 +322,11 @@ def train_ml_optimizer(finetune_yolo: bool = False, epochs: int = 60) -> Dict:
     rng = np.random.default_rng(42)
     pos_idx = np.where(y == 1)[0]
     neg_idx = np.where(y == 0)[0]
+    if len(pos_idx) < 2 or len(neg_idx) < 2:
+        raise RuntimeError(
+            f"Need at least 2 positive and 2 negative samples for stratified split "
+            f"(found {len(pos_idx)} positive, {len(neg_idx)} negative)."
+        )
     rng.shuffle(pos_idx)
     rng.shuffle(neg_idx)
 
@@ -333,10 +346,13 @@ def train_ml_optimizer(finetune_yolo: bool = False, epochs: int = 60) -> Dict:
     X_val_n = (X_val - mean) / std
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(42)
     model = PlateQualityMLP(len(FEATURE_NAMES)).to(device)
     n_pos = max(1.0, float((y_trn == 1).sum()))
     n_neg = max(1.0, float((y_trn == 0).sum()))
-    pos_weight = torch.tensor([n_neg / n_pos], dtype=torch.float32, device=device)
+    # Dampened class weighting avoids flooding precision with false positives
+    pw_val = float(np.sqrt(max(1.0, n_neg / n_pos)))
+    pos_weight = torch.tensor([pw_val], dtype=torch.float32, device=device)
 
     criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-3)
@@ -361,18 +377,25 @@ def train_ml_optimizer(finetune_yolo: bool = False, epochs: int = 60) -> Dict:
     model.eval()
     with torch.no_grad():
         val_probs = torch.sigmoid(model(vx)).cpu().numpy()
-    preds = (val_probs >= 0.5).astype(np.int32)
     yv = y_val.astype(np.int32)
 
-    tp = int(((preds == 1) & (yv == 1)).sum())
-    tn = int(((preds == 0) & (yv == 0)).sum())
-    fp = int(((preds == 1) & (yv == 0)).sum())
-    fn = int(((preds == 0) & (yv == 1)).sum())
+    best_th = 0.50
+    best_metrics = None
+    for th in (0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65):
+        preds = (val_probs >= th).astype(np.int32)
+        tp = int(((preds == 1) & (yv == 1)).sum())
+        tn = int(((preds == 0) & (yv == 0)).sum())
+        fp = int(((preds == 1) & (yv == 0)).sum())
+        fn = int(((preds == 0) & (yv == 1)).sum())
+        acc = (tp + tn) / max(1, len(yv))
+        prec = tp / max(1, tp + fp)
+        rec = tp / max(1, tp + fn)
+        f1 = (2 * prec * rec) / max(1e-6, prec + rec)
+        if best_metrics is None or f1 > best_metrics[0]:
+            best_th = float(th)
+            best_metrics = (f1, acc, prec, rec, tp, tn, fp, fn)
 
-    acc = (tp + tn) / max(1, len(yv))
-    prec = tp / max(1, tp + fp)
-    rec = tp / max(1, tp + fn)
-    f1 = (2 * prec * rec) / max(1e-6, prec + rec)
+    f1, acc, prec, rec, tp, tn, fp, fn = best_metrics
 
     cpu_state = {k: v.cpu() for k, v in model.state_dict().items()}
     torch.save(
@@ -380,6 +403,7 @@ def train_ml_optimizer(finetune_yolo: bool = False, epochs: int = 60) -> Dict:
             "state_dict": cpu_state,
             "mean": mean.tolist(),
             "std": std.tolist(),
+            "threshold": best_th,
             "feature_names": list(FEATURE_NAMES),
         },
         ML_MODEL_PATH,
@@ -438,6 +462,7 @@ def train_ml_optimizer(finetune_yolo: bool = False, epochs: int = 60) -> Dict:
         "val_precision": round(prec, 4),
         "val_recall": round(rec, 4),
         "val_f1": round(f1, 4),
+        "val_threshold": best_th,
         "confusion_matrix": {"tp": tp, "tn": tn, "fp": fp, "fn": fn},
         "train_seconds": elapsed,
         "trained_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

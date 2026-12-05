@@ -101,6 +101,7 @@ async def security_auth_middleware(request: Request, call_next):
     path = request.url.path
     if (
         path == "/"
+        or path == "/favicon.ico"
         or path.startswith("/static/")
         or path in ("/api/health", "/api/auth/status", "/api/auth/login")
     ):
@@ -170,6 +171,20 @@ async def index():
     if not os.path.exists(index_path):
         return HTMLResponse("<h1>ANPR Guard UI missing</h1>", status_code=500)
     return FileResponse(index_path)
+
+
+_FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    '<path d="M16 3L27 7.5V15.5C27 22.3 22.2 27.6 16 29.5C9.8 27.6 5 22.3 5 15.5V7.5L16 3Z" '
+    'fill="#1e3a8a" stroke="#93c5fd" stroke-width="1.8"/>'
+    '<path d="M11.5 16.5L14.5 19.5L20.8 13" stroke="#e2e8f0" stroke-width="2" '
+    'stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>'
+)
+
+
+@app.get("/favicon.ico")
+async def favicon():
+    return Response(content=_FAVICON_SVG, media_type="image/svg+xml")
 
 
 @app.get("/api/health")
